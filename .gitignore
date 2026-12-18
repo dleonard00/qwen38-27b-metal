@@ -1,0 +1,36 @@
+# Build outputs & compiled Metal/C++ artifacts
+build/
+*.metallib
+*.dylib
+*.air
+*.o
+*.a
+*.so
+
+# Python / uv environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Runtime logs, PIDs, caches & secrets
+logs/
+cache/
+*.log
+*.pid
+.env
+.env.*
+
+# Model weights & binary dumps
+*.safetensors
+*.bin
+*.gguf
+*.npz
+*.pt
+*.pth
+*.onnx
+
+# macOS / Editor
+.DS_Store
+.vscode/
+.idea/
