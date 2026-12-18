@@ -8,7 +8,7 @@ OBJCXXFLAGS = -O3 -std=c++20 -fobjc-arc -arch arm64 -I native
 METALFLAGS  = -std=metal4.1 -O3 -ffast-math -I metal
 LDFLAGS     = -lpthread -framework Metal -framework Foundation -framework Accelerate
 
-all: dylib test
+all: metallib dylib test
 dylib: build/libqwen38_metal.dylib
 test: build/qwen38-test
 metallib: build/qwen38.metallib

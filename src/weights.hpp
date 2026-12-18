@@ -73,6 +73,18 @@ struct Qwen38Config {
     static constexpr uint32_t DF_MASK_TOKEN   = 248070;
     static constexpr int      DF_TAPS[5]      = {5, 19, 33, 47, 61};
 
+    // SoloSpec (nvidia/Qwen3.8-27B-SoloSpec)
+    static constexpr uint32_t SOLO_BLOCK      = 32;
+    static constexpr uint32_t SOLO_DEPTH      = 31;
+    static constexpr uint32_t SOLO_TOPK       = 20;
+    static constexpr uint32_t SOLO_NSLOT      = 21;
+    static constexpr uint32_t SOLO_LORA_RANK  = 128;
+    static constexpr float    SOLO_LORA_SCALE = 2.0f; // lora_alpha(256) / r(128)
+    static constexpr uint32_t SOLO_LT_R       = 512;
+    static constexpr uint32_t SOLO_LT_HID     = 512;
+    static constexpr uint32_t SOLO_LT_MH      = 32;
+    static constexpr uint32_t SOLO_MASK_TOKEN = 248070;
+
     static constexpr bool is_full_attn(int l) { return (l % 4) == 3; }
 };
 
@@ -132,9 +144,10 @@ struct DFlash2LayerWeights {
     Slice mlp_conv_proj;
     Slice q_norm;
     Slice k_norm;
-    Q4Linear q_proj;
-    Q4Linear k_proj;
-    Q4Linear v_proj;
+    Q4Linear qkv_proj; // Zero-copy concatenated Q(4096) + K(1024) + V(1024) = [6144, 5120]!
+    Q4Linear q_proj;   // sub-slice of qkv_proj
+    Q4Linear k_proj;   // sub-slice of qkv_proj
+    Q4Linear v_proj;   // sub-slice of qkv_proj
     Q4Linear o_proj;
     Q4Linear gate_proj;
     Q4Linear up_proj;
@@ -152,6 +165,57 @@ struct DFlash2Weights {
     Q4Linear lm_head_q4;   // [248320, 5120] Q4_0 draft-only LM head (715 MB; target verify uses untouched MLX8!)
     DFlash2LayerWeights layers[Qwen38Config::DF_LAYERS];
 };
+
+struct SoloSpecLayerQ4 {
+    Q4Linear in_proj_all; // GDN [16480, 5120]
+    Q4Linear out_proj;    // GDN [5120, 6144]
+    Q4Linear qkv_proj;    // FA  [14336, 5120]
+    Q4Linear o_proj;      // FA  [5120, 6144]
+    Q4Linear gate_proj;   // MLP [17408, 5120]
+    Q4Linear up_proj;     // MLP [17408, 5120]
+    Q4Linear down_proj;   // MLP [5120, 17408]
+};
+
+struct SoloSpecWeights {
+    bool loaded = false;
+    bool q4_draft = false;
+    Slice lora_A[Qwen38Config::NUM_LAYERS]; // [128, 6144] BF16
+    Slice lora_B[Qwen38Config::NUM_LAYERS]; // [5120, 128] BF16 (pre-scaled by 2.0)
+    SoloSpecLayerQ4 q4_layers[Qwen38Config::NUM_LAYERS];
+    Q4Linear lm_head_q4;                    // [248320, 5120] Q4_0 draft-only LM head
+
+    // LiteTree head weights (projected on GPU at startup)
+    Slice lt_w;       // [5120] F32
+    Slice lt_Wv;      // [512, 5120] BF16
+    Slice lt_Wu;      // [512, 5120] BF16
+    Slice lt_unary;   // [248320] F32
+    Slice lt_child;   // [248320, 512] F16
+    Slice lt_parent;  // [248320, 512] F16
+    Slice lt_Wh;      // [512, 5120] BF16
+    Slice lt_mix;     // [512, 544] F32 (cat(M, Wm, dim=0).T)
+    Slice lt_W1_rowT; // [104, 512] F32 (cat(context[512,72], hidden[512,32], dim=1).T)
+    Slice lt_W1_slotT;// [21, 512] F32
+    Slice lt_w_plp;   // [512] F32
+    Slice lt_W1_pinT; // [21, 512] F32
+    Slice lt_b1;      // [512] F32
+    Slice lt_W2T;     // [512, 22] F32
+    Slice lt_b2;      // [22] F32
+    Slice lt_q_nxt;   // [21] F32
+    Slice lt_q_prv;   // [21] F32
+    Slice lt_g;       // [31, 512] F32
+    Slice lt_gh;      // [31, 512] F32
+    Slice lt_log_a;   // [31] F32
+    Slice lt_eq;      // [31] F32
+    Slice lt_bn;      // [31] F32
+    Slice lt_T;       // [31, 21, 20] F32
+};
+
+static inline uint16_t f32_to_bf16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
 
 static inline float bf16_to_f32(uint16_t h) {
     uint32_t u = (uint32_t)h << 16;
@@ -276,7 +340,7 @@ static bool run_copy_jobs(const std::vector<CopyJob>& jobs) {
     if (jobs.empty()) return true;
     std::atomic<size_t> next{0};
     std::atomic<bool> ok{true};
-    unsigned nthreads = std::min<unsigned>(16, std::max<unsigned>(4, std::thread::hardware_concurrency()));
+    unsigned nthreads = std::min<unsigned>(12, std::max<unsigned>(4, std::thread::hardware_concurrency()));
     std::vector<std::thread> workers;
     workers.reserve(nthreads);
     for (unsigned t = 0; t < nthreads; ++t) {
@@ -325,6 +389,7 @@ struct Qwen38Weights {
     Mlx8Linear lm_head; // [248320, 5120] MLX8 (shared with DFlash2!)
     LayerWeights layers[Qwen38Config::NUM_LAYERS];
     DFlash2Weights dflash;
+    SoloSpecWeights solo;
 
     bool load(const std::string& model_dir, const std::string& dflash_dir,
               MetalArena& arena, MMPipeline* first_touch_pso) {
@@ -435,7 +500,7 @@ struct Qwen38Weights {
 
         // Load DFlash2 (Q4_0 5L + draft-only Q4_0 lm_head; target verify uses untouched exact MLX8 lm_head!)
         std::vector<CopyJob> df_jobs;
-        struct Q4Job { std::string name; uint32_t N, K; Q4Linear* dst; };
+        struct Q4Job { std::string name; uint32_t N, K; Q4Linear* dst; uint32_t row_off; };
         std::vector<Q4Job> qjobs;
         SafetensorsIndex df_idx;
         std::string df_file;
@@ -454,7 +519,7 @@ struct Qwen38Weights {
                 dst.N = N; dst.K = K;
                 dst.w = arena.alloc((size_t)N * (K >> 1));
                 dst.s = arena.alloc((size_t)N * (K >> 5) * 2);
-                qjobs.push_back(Q4Job{name, N, K, &dst});
+                qjobs.push_back(Q4Job{name, N, K, &dst, 0u});
                 return true;
             };
             bool df_ok = true;
@@ -478,9 +543,23 @@ struct Qwen38Weights {
                 df_ok &= alloc_df_bf16(pfx + "mlp_conv.kernel_projection.weight", (size_t)Qwen38Config::DF_CONV_PROJ * H * 2, DL.mlp_conv_proj);
                 df_ok &= alloc_df_bf16(pfx + "self_attn.q_norm.weight", 128ull * 2, DL.q_norm);
                 df_ok &= alloc_df_bf16(pfx + "self_attn.k_norm.weight", 128ull * 2, DL.k_norm);
-                df_ok &= add_q4(pfx + "self_attn.q_proj.weight", Qwen38Config::DF_Q_DIM, H, DL.q_proj);
-                df_ok &= add_q4(pfx + "self_attn.k_proj.weight", Qwen38Config::DF_KV_DIM, H, DL.k_proj);
-                df_ok &= add_q4(pfx + "self_attn.v_proj.weight", Qwen38Config::DF_KV_DIM, H, DL.v_proj);
+                {
+                    uint32_t nq = Qwen38Config::DF_Q_DIM, nkv = Qwen38Config::DF_KV_DIM, ntot = nq + 2u * nkv;
+                    std::string sq = pfx + "self_attn.q_proj.weight";
+                    std::string sk = pfx + "self_attn.k_proj.weight";
+                    std::string sv = pfx + "self_attn.v_proj.weight";
+                    if (df_idx.tensors.count(sq) && df_idx.tensors.count(sk) && df_idx.tensors.count(sv)) {
+                        DL.qkv_proj.N = ntot; DL.qkv_proj.K = H;
+                        DL.qkv_proj.w = arena.alloc((size_t)ntot * (H >> 1));
+                        DL.qkv_proj.s = arena.alloc((size_t)ntot * (H >> 5) * 2);
+                        DL.q_proj.N = nq;  DL.q_proj.K = H;
+                        DL.k_proj.N = nkv; DL.k_proj.K = H;
+                        DL.v_proj.N = nkv; DL.v_proj.K = H;
+                        qjobs.push_back(Q4Job{sq, nq,  H, &DL.qkv_proj, 0u});
+                        qjobs.push_back(Q4Job{sk, nkv, H, &DL.qkv_proj, nq});
+                        qjobs.push_back(Q4Job{sv, nkv, H, &DL.qkv_proj, nq + nkv});
+                    } else { df_ok = false; }
+                }
                 df_ok &= add_q4(pfx + "self_attn.o_proj.weight", H, Qwen38Config::DF_Q_DIM, DL.o_proj);
                 df_ok &= add_q4(pfx + "mlp.gate_proj.weight", Qwen38Config::DF_INTER, H, DL.gate_proj);
                 df_ok &= add_q4(pfx + "mlp.up_proj.weight",   Qwen38Config::DF_INTER, H, DL.up_proj);
@@ -491,12 +570,33 @@ struct Qwen38Weights {
 
         // Single arena commit + parallel pread + parallel DFlash2 Q4_0 + draft lm_head_q4 quantization!
         arena.commit_and_first_touch(first_touch_pso);
+        if (dflash.loaded) {
+            auto sub_slice = [](const Slice& base, size_t byte_off, size_t nbytes) -> Slice {
+                Slice r = base;
+                r.offset += byte_off;
+                r.gpu_addr += byte_off;
+                r.cpu_ptr = static_cast<uint8_t*>(base.cpu_ptr) + byte_off;
+                r.size = nbytes;
+                return r;
+            };
+            uint32_t nq = Qwen38Config::DF_Q_DIM, nkv = Qwen38Config::DF_KV_DIM;
+            size_t wb_row = H >> 1, sb_row = (size_t)(H >> 5) * 2;
+            for (int l = 0; l < (int)Qwen38Config::DF_LAYERS; ++l) {
+                auto& DL = dflash.layers[l];
+                DL.q_proj.w = sub_slice(DL.qkv_proj.w, 0, (size_t)nq * wb_row);
+                DL.q_proj.s = sub_slice(DL.qkv_proj.s, 0, (size_t)nq * sb_row);
+                DL.k_proj.w = sub_slice(DL.qkv_proj.w, (size_t)nq * wb_row, (size_t)nkv * wb_row);
+                DL.k_proj.s = sub_slice(DL.qkv_proj.s, (size_t)nq * sb_row, (size_t)nkv * sb_row);
+                DL.v_proj.w = sub_slice(DL.qkv_proj.w, (size_t)(nq + nkv) * wb_row, (size_t)nkv * wb_row);
+                DL.v_proj.s = sub_slice(DL.qkv_proj.s, (size_t)(nq + nkv) * sb_row, (size_t)nkv * sb_row);
+            }
+        }
         jobs.insert(jobs.end(), df_jobs.begin(), df_jobs.end());
         if (!run_copy_jobs(jobs)) { fprintf(stderr, "[weights] run_copy_jobs failed!\n"); return false; }
 
         if (dflash.loaded && !qjobs.empty()) {
             std::atomic<size_t> qnext{0};
-            unsigned nthreads = std::min<unsigned>(16, std::max<unsigned>(4, std::thread::hardware_concurrency()));
+            unsigned nthreads = std::min<unsigned>(12, std::max<unsigned>(4, std::thread::hardware_concurrency()));
             std::vector<std::thread> qw;
             // Quantize DFlash2 5L + draft-only lm_head_q4 concurrently!
             constexpr uint32_t LM_CHUNKS = 32;
@@ -513,8 +613,9 @@ struct Qwen38Weights {
                             const auto& ti = df_idx.tensors.at(qj.name);
                             buf.resize(ti.nbytes >> 1);
                             ::pread(fd, buf.data(), ti.nbytes, (off_t)ti.file_offset);
-                            quantize_bf16_to_q4(buf.data(), static_cast<uint8_t*>(qj.dst->w.cpu_ptr),
-                                                static_cast<uint16_t*>(qj.dst->s.cpu_ptr), qj.N, qj.K);
+                            uint8_t* dw = static_cast<uint8_t*>(qj.dst->w.cpu_ptr) + (size_t)qj.row_off * (qj.K >> 1);
+                            uint16_t* ds = static_cast<uint16_t*>(qj.dst->s.cpu_ptr) + (size_t)qj.row_off * (qj.K >> 5);
+                            quantize_bf16_to_q4(buf.data(), dw, ds, qj.N, qj.K);
                         } else {
                             uint32_t ci = (uint32_t)(i - qjobs.size());
                             uint32_t r0 = (uint32_t)((uint64_t)V * ci / LM_CHUNKS);
@@ -540,6 +641,221 @@ struct Qwen38Weights {
                 std::chrono::duration<double>(t1 - t0).count(),
                 (double)arena.total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                 arena.num_slabs());
+        return true;
+    }
+
+    bool load_solospec(const std::string& solospec_dir, bool enable_q4_draft,
+                       MetalArena& solo_arena, MMPipeline* first_touch_pso) {
+        if (solospec_dir.empty()) return false;
+        auto t0 = std::chrono::steady_clock::now();
+        SafetensorsIndex ad_idx, lt_idx;
+        if (!ad_idx.parse_shard_header(solospec_dir + "/adapter_model.safetensors")) {
+            fprintf(stderr, "[solospec] Failed to open %s/adapter_model.safetensors\n", solospec_dir.c_str());
+            return false;
+        }
+        if (!lt_idx.parse_shard_header(solospec_dir + "/litetree/head.safetensors")) {
+            fprintf(stderr, "[solospec] Failed to open %s/litetree/head.safetensors\n", solospec_dir.c_str());
+            return false;
+        }
+        constexpr uint32_t H = Qwen38Config::H;
+        constexpr uint32_t I = Qwen38Config::INTER;
+        constexpr uint32_t V = Qwen38Config::VOCAB_SIZE;
+        constexpr uint32_t R = Qwen38Config::SOLO_LORA_RANK;
+        constexpr uint32_t D_IN = 6144;
+        constexpr uint32_t LT_R = Qwen38Config::SOLO_LT_R;
+        constexpr uint32_t LT_HID = Qwen38Config::SOLO_LT_HID;
+
+        // Allocate LoRA BF16 tensors (176 MiB)
+        for (uint32_t l = 0; l < Qwen38Config::NUM_LAYERS; ++l) {
+            solo.lora_A[l] = solo_arena.alloc((size_t)R * D_IN * 2);
+            solo.lora_B[l] = solo_arena.alloc((size_t)H * R * 2);
+        }
+        // Allocate LiteTree tensors (~495 MiB including vocab tables)
+        solo.lt_w        = solo_arena.alloc((size_t)H * 4);
+        solo.lt_Wv       = solo_arena.alloc((size_t)LT_R * H * 2);
+        solo.lt_Wu       = solo_arena.alloc((size_t)LT_R * H * 2);
+        solo.lt_unary    = solo_arena.alloc((size_t)V * 4);
+        solo.lt_child    = solo_arena.alloc((size_t)V * LT_R * 2);
+        solo.lt_parent   = solo_arena.alloc((size_t)V * LT_R * 2);
+        solo.lt_Wh       = solo_arena.alloc((size_t)LT_R * H * 2);
+        solo.lt_mix      = solo_arena.alloc((size_t)LT_R * 544u * 4);
+        solo.lt_W1_rowT  = solo_arena.alloc((size_t)104u * LT_HID * 4);
+        solo.lt_W1_slotT = solo_arena.alloc((size_t)21u * LT_HID * 4);
+        solo.lt_w_plp    = solo_arena.alloc((size_t)LT_HID * 4);
+        solo.lt_W1_pinT  = solo_arena.alloc((size_t)21u * LT_HID * 4);
+        solo.lt_b1       = solo_arena.alloc((size_t)LT_HID * 4);
+        solo.lt_W2T      = solo_arena.alloc((size_t)LT_HID * 22u * 4);
+        solo.lt_b2       = solo_arena.alloc((size_t)22u * 4);
+        solo.lt_q_nxt    = solo_arena.alloc((size_t)21u * 4);
+        solo.lt_q_prv    = solo_arena.alloc((size_t)21u * 4);
+        solo.lt_g        = solo_arena.alloc((size_t)31u * LT_R * 4);
+        solo.lt_gh       = solo_arena.alloc((size_t)31u * LT_R * 4);
+        solo.lt_log_a    = solo_arena.alloc((size_t)31u * 4);
+        solo.lt_eq       = solo_arena.alloc((size_t)31u * 4);
+        solo.lt_bn       = solo_arena.alloc((size_t)31u * 4);
+        solo.lt_T        = solo_arena.alloc((size_t)31u * 21u * 20u * 4);
+
+        auto alloc_q4 = [&](uint32_t N, uint32_t K, Q4Linear& out) {
+            out.N = N; out.K = K;
+            out.w = solo_arena.alloc((size_t)N * (K >> 1));
+            out.s = solo_arena.alloc((size_t)N * (K >> 5) * 2);
+        };
+        if (enable_q4_draft) {
+            for (uint32_t l = 0; l < Qwen38Config::NUM_LAYERS; ++l) {
+                auto& QL = solo.q4_layers[l];
+                if (!layers[l].is_full) {
+                    alloc_q4(Qwen38Config::GDN_IN_ALL_DIM, H, QL.in_proj_all);
+                    alloc_q4(H, Qwen38Config::GDN_V_DIM, QL.out_proj);
+                } else {
+                    alloc_q4(Qwen38Config::FA_QKV_DIM, H, QL.qkv_proj);
+                    alloc_q4(H, Qwen38Config::FA_O_IN_DIM, QL.o_proj);
+                }
+                alloc_q4(I, H, QL.gate_proj);
+                alloc_q4(I, H, QL.up_proj);
+                alloc_q4(H, I, QL.down_proj);
+            }
+            if (dflash.loaded) {
+                solo.lm_head_q4 = dflash.lm_head_q4;
+            } else {
+                alloc_q4(V, H, solo.lm_head_q4);
+            }
+        }
+
+        solo_arena.commit_and_first_touch(first_touch_pso);
+
+        // Read & convert F32 LoRA weights -> BF16 (pre-baking scale=2.0 into lora_B!)
+        auto read_f32_tensor = [](const SafetensorsIndex& sidx, int fd, const std::string& name, std::vector<float>& out) -> bool {
+            auto it = sidx.tensors.find(name);
+            if (it == sidx.tensors.end() || it->second.dtype != "F32") {
+                fprintf(stderr, "[solospec] Missing/non-F32 tensor %s\n", name.c_str());
+                return false;
+            }
+            out.resize(it->second.nbytes >> 2);
+            size_t done = 0;
+            uint8_t* dp = reinterpret_cast<uint8_t*>(out.data());
+            while (done < it->second.nbytes) {
+                ssize_t nr = ::pread(fd, dp + done, it->second.nbytes - done, (off_t)(it->second.file_offset + done));
+                if (nr <= 0) return false;
+                done += (size_t)nr;
+            }
+            return true;
+        };
+
+        {
+            std::atomic<uint32_t> next_l{0};
+            std::atomic<bool> ok{true};
+            unsigned nt = 8;
+            std::vector<std::thread> workers;
+            std::string ad_path = solospec_dir + "/adapter_model.safetensors";
+            for (unsigned t = 0; t < nt; ++t) {
+                workers.emplace_back([&]() {
+                    int fd = ::open(ad_path.c_str(), O_RDONLY);
+                    if (fd < 0) { ok.store(false); return; }
+                    std::vector<float> buf;
+                    while (ok.load(std::memory_order_relaxed)) {
+                        uint32_t l = next_l.fetch_add(1, std::memory_order_relaxed);
+                        if (l >= Qwen38Config::NUM_LAYERS) break;
+                        std::string base = "base_model.model.model.layers." + std::to_string(l) +
+                                           (layers[l].is_full ? ".self_attn.o_proj" : ".linear_attn.out_proj");
+                        if (!read_f32_tensor(ad_idx, fd, base + ".lora_A.weight", buf) || buf.size() != (size_t)R * D_IN) {
+                            ok.store(false); break;
+                        }
+                        uint16_t* dA = static_cast<uint16_t*>(solo.lora_A[l].cpu_ptr);
+                        for (size_t i = 0; i < buf.size(); ++i) dA[i] = f32_to_bf16(buf[i]);
+                        if (!read_f32_tensor(ad_idx, fd, base + ".lora_B.weight", buf) || buf.size() != (size_t)H * R) {
+                            ok.store(false); break;
+                        }
+                        uint16_t* dB = static_cast<uint16_t*>(solo.lora_B[l].cpu_ptr);
+                        for (size_t i = 0; i < buf.size(); ++i) dB[i] = f32_to_bf16(buf[i] * Qwen38Config::SOLO_LORA_SCALE);
+                    }
+                    ::close(fd);
+                });
+            }
+            for (auto& w : workers) w.join();
+            if (!ok.load()) return false;
+        }
+
+        // Read & pack LiteTree head tensors (exact match to LiteTreeScorer.__init__)
+        {
+            int fd = ::open((solospec_dir + "/litetree/head.safetensors").c_str(), O_RDONLY);
+            if (fd < 0) return false;
+            std::vector<float> buf, buf2;
+            auto copy_f32 = [&](const std::string& name, Slice& dst, size_t n) -> bool {
+                if (!read_f32_tensor(lt_idx, fd, name, buf) || buf.size() != n) return false;
+                std::memcpy(dst.cpu_ptr, buf.data(), n * 4);
+                return true;
+            };
+            auto copy_bf16 = [&](const std::string& name, Slice& dst, size_t n) -> bool {
+                if (!read_f32_tensor(lt_idx, fd, name, buf) || buf.size() != n) return false;
+                uint16_t* dp = static_cast<uint16_t*>(dst.cpu_ptr);
+                for (size_t i = 0; i < n; ++i) dp[i] = f32_to_bf16(buf[i]);
+                return true;
+            };
+            bool ok = true;
+            ok &= copy_f32 ("w.weight",   solo.lt_w,  H);
+            ok &= copy_bf16("Wv.weight",  solo.lt_Wv, (size_t)LT_R * H);
+            ok &= copy_bf16("Wu.weight",  solo.lt_Wu, (size_t)LT_R * H);
+            ok &= copy_bf16("Wh.weight",  solo.lt_Wh, (size_t)LT_R * H);
+            ok &= copy_f32 ("mlp.0.bias", solo.lt_b1, LT_HID);
+            ok &= copy_f32 ("mlp.2.bias", solo.lt_b2, 22);
+            ok &= copy_f32 ("g",          solo.lt_g,  31u * LT_R);
+            ok &= copy_f32 ("gh",         solo.lt_gh, 31u * LT_R);
+            ok &= copy_f32 ("log_a",      solo.lt_log_a, 31);
+            ok &= copy_f32 ("eq",         solo.lt_eq, 31);
+            ok &= copy_f32 ("bn",         solo.lt_bn, 31);
+            ok &= copy_f32 ("T",          solo.lt_T,  31u * 21u * 20u);
+
+            // q.weight [1, 42] -> q_nxt [21], q_prv [21]
+            if (ok && read_f32_tensor(lt_idx, fd, "q.weight", buf) && buf.size() == 42) {
+                std::memcpy(solo.lt_q_nxt.cpu_ptr, buf.data(), 21 * 4);
+                std::memcpy(solo.lt_q_prv.cpu_ptr, buf.data() + 21, 21 * 4);
+            } else ok = false;
+
+            // mix = cat(M[512, 512], Wm[32, 512], dim=0).T -> [512, 544]
+            if (ok && read_f32_tensor(lt_idx, fd, "M.weight", buf) && buf.size() == LT_R * LT_R
+                   && read_f32_tensor(lt_idx, fd, "Wm.weight", buf2) && buf2.size() == 32u * LT_R) {
+                float* dst = static_cast<float*>(solo.lt_mix.cpu_ptr);
+                for (uint32_t k = 0; k < LT_R; ++k) {
+                    for (uint32_t c = 0; c < LT_R; ++c) dst[(size_t)k * 544u + c] = buf[(size_t)c * LT_R + k];
+                    for (uint32_t c = 0; c < 32u;  ++c) dst[(size_t)k * 544u + LT_R + c] = buf2[(size_t)c * LT_R + k];
+                }
+            } else ok = false;
+
+            // mlp.0.weight [512, 147] -> split (72 context, 21 slot, 1 log_p, 21 rank, 32 hidden)
+            if (ok && read_f32_tensor(lt_idx, fd, "mlp.0.weight", buf) && buf.size() == LT_HID * 147u) {
+                float* d_row  = static_cast<float*>(solo.lt_W1_rowT.cpu_ptr);  // [104, 512]
+                float* d_slot = static_cast<float*>(solo.lt_W1_slotT.cpu_ptr); // [21, 512]
+                float* d_plp  = static_cast<float*>(solo.lt_w_plp.cpu_ptr);    // [512]
+                float* d_pin  = static_cast<float*>(solo.lt_W1_pinT.cpu_ptr);  // [21, 512]
+                for (uint32_t h = 0; h < LT_HID; ++h) {
+                    const float* row = buf.data() + (size_t)h * 147u;
+                    for (uint32_t i = 0; i < 72u; ++i) d_row[(size_t)i * LT_HID + h] = row[i];
+                    for (uint32_t i = 0; i < 21u; ++i) d_slot[(size_t)i * LT_HID + h] = row[72u + i];
+                    d_plp[h] = row[93u];
+                    for (uint32_t i = 0; i < 21u; ++i) d_pin[(size_t)i * LT_HID + h] = row[94u + i];
+                    for (uint32_t i = 0; i < 32u; ++i) d_row[(size_t)(72u + i) * LT_HID + h] = row[115u + i];
+                }
+            } else ok = false;
+
+            // mlp.2.weight [22, 512].T -> [512, 22]
+            if (ok && read_f32_tensor(lt_idx, fd, "mlp.2.weight", buf) && buf.size() == 22u * LT_HID) {
+                float* d_w2 = static_cast<float*>(solo.lt_W2T.cpu_ptr);
+                for (uint32_t h = 0; h < LT_HID; ++h)
+                    for (uint32_t o = 0; o < 22u; ++o)
+                        d_w2[(size_t)h * 22u + o] = buf[(size_t)o * LT_HID + h];
+            } else ok = false;
+
+            ::close(fd);
+            if (!ok) return false;
+        }
+
+        solo.loaded = true;
+        solo.q4_draft = enable_q4_draft;
+        auto t1 = std::chrono::steady_clock::now();
+        fprintf(stderr, "[solospec] Loaded rank-128 LoRA + LiteTree head (%s) in %.2fs (%.2f GiB solo arena)\n",
+                enable_q4_draft ? "Q4_0 draft turbo" : "MLX8 draft",
+                std::chrono::duration<double>(t1 - t0).count(),
+                (double)solo_arena.total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0));
         return true;
     }
 };

@@ -9,8 +9,16 @@ cd "$DIR"
 HOST="${QWEN38_HOST:-${HOST:-0.0.0.0}}"
 PORT="${QWEN38_PORT:-${PORT:-8111}}"
 MAX_CTX="${QWEN38_MAX_CTX:-${MAX_CTX:-32768}}"
-MODEL_DIR="${QWEN38_MODEL_DIR:-${MODEL_DIR:-$HOME/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit}}"
-DFLASH_DIR="${QWEN38_DFLASH_DIR:-${DRAFT_DIR:-$HOME/models/incoai/Qwen3.8-27B-DFlash2}}"
+detect_dir() {
+  for cand in "$@"; do
+    if [[ -n "$cand" && -d "$cand" ]]; then echo "$cand"; return 0; fi
+  done
+  echo "$1"
+}
+MODEL_DIR="${QWEN38_MODEL_DIR:-${MODEL_DIR:-$(detect_dir   "$HOME/apps/ai/models/mlx-serve/ddalcu/Qwen3.8-27B-MLX-Serve-8bit"   "$HOME/apps/ai/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit"   "/Users/Shared/ai/models/mlx-serve/ddalcu/Qwen3.8-27B-MLX-Serve-8bit"   "$HOME/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit")}}"
+DFLASH_DIR="${QWEN38_DFLASH_DIR:-${DRAFT_DIR:-$(detect_dir   "$HOME/apps/ai/models/incoai/Qwen3.8-27B-DFlash2"   "/Users/Shared/ai/models/incoai/Qwen3.8-27B-DFlash2"   "$HOME/models/incoai/Qwen3.8-27B-DFlash2")}}"
+SOLOSPEC_DIR="${QWEN38_SOLOSPEC_DIR:-$(detect_dir   "$HOME/apps/ai/models/nvidia/Qwen3.8-27B-SoloSpec"   "/Users/Shared/ai/models/nvidia/Qwen3.8-27B-SoloSpec"   "$HOME/models/nvidia/Qwen3.8-27B-SoloSpec")}"
+DRAFT_MODE="${QWEN38_DRAFT_MODE:-auto}"
 PYTHON_BIN="${QWEN38_PYTHON:-${DIR}/.venv/bin/python}"
 LOG_DIR="$DIR/logs"
 mkdir -p "$LOG_DIR"
@@ -18,17 +26,16 @@ LOG_FILE="$LOG_DIR/server-${PORT}.log"
 PID_FILE="$LOG_DIR/server-${PORT}.pid"
 URL="http://127.0.0.1:${PORT}"
 
-# Auto-detect GPU core count so M5 Ultra (80 cores) gets Split-K=6 while M5 Max (40 cores) keeps Split-K=4
-GPU_CORES="$(ioreg -rc AGXAccelerator -d 2 2>/dev/null | awk -F= '/"gpu-core-count"/{gsub(/[^0-9]/,"",$2); v=$2} END{print v+0}' || true)"
-if [[ "${GPU_CORES:-0}" -ge 60 ]]; then
-  DEF_SK=6
-else
-  DEF_SK=4
-fi
+# Auto-select Split-K=6 on >=60-core M5 Ultra (B<=16 uses SK=6, B=17..32 & Q4 auto-cap at SK=4!), 4 on M5 Max
+GPU_CORES="$(ioreg -l 2>/dev/null | grep -m1 '"gpu-core-count"' | awk -F= '{gsub(/[^0-9]/,"",$2); print $2}' || true)"
+DEF_SK=4
+if [[ -n "$GPU_CORES" && "$GPU_CORES" -ge 60 ]]; then DEF_SK=6; fi
 
 export QWEN38_DFLASH_TAU="${QWEN38_DFLASH_TAU:-0.0}"
 export QWEN38_MAX_TREE_BR="${QWEN38_MAX_TREE_BR:-4}"
 export QWEN38_SPLIT_K="${QWEN38_SPLIT_K:-$DEF_SK}"
+export QWEN38_DRAFT_MODE="$DRAFT_MODE"
+export QWEN38_NGRAM="${QWEN38_NGRAM:-1}"
 
 usage() {
   cat <<EOF
@@ -67,6 +74,8 @@ cmd_run() {
     --host "$HOST" --port "$PORT" \
     --model-dir "$MODEL_DIR" \
     --dflash-dir "$DFLASH_DIR" \
+    --solospec-dir "$SOLOSPEC_DIR" \
+    --draft-mode "$DRAFT_MODE" \
     --max-ctx "$MAX_CTX" "$@"
 }
 
@@ -77,6 +86,8 @@ cmd_start() {
     --host "$HOST" --port "$PORT" \
     --model-dir "$MODEL_DIR" \
     --dflash-dir "$DFLASH_DIR" \
+    --solospec-dir "$SOLOSPEC_DIR" \
+    --draft-mode "$DRAFT_MODE" \
     --max-ctx "$MAX_CTX" "$@" \
     </dev/null >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"

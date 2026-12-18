@@ -36,6 +36,8 @@ struct GdnParams {
     uint32_t conv_dim, stride_all, conv_stride, ssm_stride;
     float eps;
 };
+struct GdnWyParams { uint32_t B, num_chunks, in_stride, cur_slot, ssm_stride; };
+struct QuantInt8Params { uint32_t M, K, kg, M_pad; };
 struct FaPrepParams {
     uint32_t B, q_heads, kv_heads, head_dim, qkv_dim, max_ctx, q_head_major, slot_stride;
     float rope_theta, eps;
@@ -51,6 +53,27 @@ struct DFlash2ScatterParams { uint32_t B, n_heads, ring_cap, kv_stride; float ep
 struct DFlash2AttnParams { uint32_t q_len, ctx_end, window, ring_cap; float scale; };
 struct DFlash2BatchAttnParams { uint32_t B_streams, block_size, window, ring_cap, kv_stride; float scale; };
 struct GatherPredParams { uint32_t B_streams, H; };
+struct QuantQ4Params { uint32_t N, K, total_g32; };
+struct SoloVocabParams { uint32_t M, H, R, row_off; };
+struct SoloFaParams {
+    uint32_t B, slot, start_pos, q_heads, kv_heads, qkv_dim, max_ctx, slot_stride;
+    float rope_theta, eps, scale;
+    uint32_t depths[32];
+    uint32_t anc_mask[32];
+};
+struct SoloCommitParams {
+    uint32_t slot, in_buf, num_slots, start_pos, n_commit, max_ctx, slot_stride, conv_dim, conv_stride, ssm_stride;
+    uint8_t  nodes[32];
+};
+struct SoloGdnParams {
+    uint32_t B, slot, in_buf, num_slots, conv_dim, stride_all, conv_stride, ssm_stride, num_ops;
+    float eps;
+    int8_t  anc3[32][3];
+    uint8_t ops[128];
+    uint8_t args[128];
+};
+struct SoloTopkParams { uint32_t B, V, chunks, mask_id; };
+struct LiteTreeScoreParams { int32_t root_tok; };
 
 struct DFlashStats {
     uint64_t cycles = 0;
@@ -65,6 +88,7 @@ struct PrefixSlot {
     uint32_t len = 0;
     uint32_t df_len = 0;
     uint64_t lru_seq = 0;
+    bool allocated = false;
     Slice fa_k[Qwen38Config::NUM_FA_LAYERS];
     Slice fa_v[Qwen38Config::NUM_FA_LAYERS];
     Slice gdn_conv[Qwen38Config::NUM_GDN_LAYERS];
@@ -107,7 +131,21 @@ public:
         dp(p_df_concat5_); dp(p_df_concat5_gather_); dp(p_df_conv_prep_); dp(p_df_conv_fin_);
         dp(p_df_qk_prep_); dp(p_df_v_ring_); dp(p_df_k_scatter_); dp(p_df_v_scatter_);
         dp(p_df_sdpa_); dp(p_df_qk_batch_); dp(p_df_sdpa_batch_); dp(p_df_gather_pred_);
+        dp(p_q4_bn32_m8_); dp(p_q4_bn32_m16_); dp(p_q4_bn32_m32_);
+        dp(p_q4_bn32_sk_m8_); dp(p_q4_bn32_sk_m16_); dp(p_q4_bn32_sk_m32_);
+        dp(p_df_qkv_prep_); dp(p_df_qkv_batch_); dp(p_df_sdpa_blk_); dp(p_df_sdpa_batch_blk_);
+        dp(p_gdn_wy_prep_); dp(p_gdn_wy_scan_); dp(p_mlx8_64x64_db_); dp(p_mlx8_128x64_sb_);
+        dp(p_quant_i8_); dp(p_mlx8_i8_64_); dp(p_mlx8_i8_128_);
+        dp(p_quant_q4_); dp(p_bf16_m32_solo_); dp(p_solo_rms1e5_); dp(p_solo_vocab_post_);
+        dp(p_fa_prep_solo_); dp(p_fa_dec_solo_); dp(p_fa_commit_path_);
+        dp(p_gdn_conv_solo_); dp(p_gdn_rec_solo_); dp(p_gdn_conv_commit_path_); dp(p_gdn_ssm_commit_path_);
+        dp(p_solo_topk1_); dp(p_solo_topk2_); dp(p_lt_ln_mw_); dp(p_lt_scores_);
+        dp(p_quant_i8_g32_); dp(p_q4_i8_m32_); dp(p_q4_i8_sk_m32_);
+        dp(p_lora_a_sk_); dp(p_gdn_rec_solodraft_4dv_); dp(p_rms_norm_i8g32_);
+        dp(p_q4_i8_bk128_m32_); dp(p_q4_i8_bk128_sk_m32_); dp(p_mlx8_bn64_sk_m32_);
+        dp(p_q4_i8_bk64_db_m32_); dp(p_q4_i8_bk64_db_sk_m32_);
         p_arena_.reset();
+        solo_arena_.reset();
         w_arena_.reset();
         s_arena_.reset();
         mm_destroy(ctx_);
@@ -115,7 +153,8 @@ public:
     }
 
     bool init(const std::string& model_dir, const std::string& metallib_path,
-              const std::string& dflash_dir = "", uint32_t max_ctx = 32768, uint32_t num_slots = MAX_SLOTS) {
+              const std::string& dflash_dir = "", uint32_t max_ctx = 32768, uint32_t num_slots = MAX_SLOTS,
+              const std::string& solospec_dir = "") {
         mm_set_qos_interactive();
         auto t0 = std::chrono::steady_clock::now();
         max_ctx_ = max_ctx;
@@ -206,23 +245,91 @@ public:
         p_df_qk_batch_      = load_p("dflash2_qk_norm_rope_batch");
         p_df_sdpa_batch_    = load_p("dflash2_noncausal_sdpa_batch");
         p_df_gather_pred_   = load_p("dflash2_gather_pred_rows");
+        p_q4_bn32_m8_       = load_p("gemm_q4_bn32_bk128_m8");
+        p_q4_bn32_m16_      = load_p("gemm_q4_bn32_bk128_m16");
+        p_q4_bn32_m32_      = load_p("gemm_q4_bn32_bk128_m32");
+        p_q4_bn32_sk_m8_    = load_p("gemm_q4_bn32_bk128_sk_m8");
+        p_q4_bn32_sk_m16_   = load_p("gemm_q4_bn32_bk128_sk_m16");
+        p_q4_bn32_sk_m32_   = load_p("gemm_q4_bn32_bk128_sk_m32");
+        p_df_qkv_prep_      = load_p("dflash2_qkv_norm_rope");
+        p_df_qkv_batch_     = load_p("dflash2_qkv_norm_rope_batch");
+        p_df_sdpa_blk_      = load_p("dflash2_noncausal_sdpa_blk");
+        p_df_sdpa_batch_blk_= load_p("dflash2_noncausal_sdpa_batch_blk");
+        p_gdn_wy_prep_      = load_p("gdn_wy_prep_32");
+        p_gdn_wy_scan_      = load_p("gdn_wy_scan_32");
+        p_mlx8_64x64_db_    = load_p("gemm_mlx8_nax_64x64_db");
+        p_mlx8_128x64_sb_   = load_p("gemm_mlx8_nax_128x64_sb");
+        p_quant_i8_         = load_p("quantize_bf16_to_int8_g64");
+        p_mlx8_i8_64_       = load_p("gemm_mlx8_int8_nax_64x64");
+        p_mlx8_i8_128_      = load_p("gemm_mlx8_int8_nax_128x64");
+        p_quant_q4_         = load_p("quantize_mlx8_to_q4");
+        p_bf16_m32_solo_    = load_p("gemm_bf16_nax_m32_solo");
+        p_solo_rms1e5_      = load_p("solospec_rmsnorm_1e5");
+        p_solo_vocab_post_  = load_p("solospec_vocab_post");
+        p_fa_prep_solo_     = load_p("fa_qkv_norm_rope_solotree");
+        p_fa_dec_solo_      = load_p("fa_gqa_decode_sdpa_gate_solotree");
+        p_fa_commit_path_   = load_p("fa_commit_path");
+        p_gdn_conv_solo_    = load_p("gdn_conv_silu_qk_norm_solotree");
+        p_gdn_rec_solo_     = load_p("gdn_recurrence_f32_solotree");
+        p_gdn_conv_commit_path_ = load_p("gdn_conv_commit_path");
+        p_gdn_ssm_commit_path_  = load_p("gdn_ssm_commit_path");
+        p_solo_topk1_       = load_p("solospec_topk20_stage1");
+        p_solo_topk2_       = load_p("solospec_topk20_stage2");
+        p_lt_ln_mw_         = load_p("litetree_ln_mw");
+        p_lt_scores_        = load_p("litetree_head_scores");
+        p_quant_i8_g32_     = load_p("quantize_bf16_to_int8_g32");
+        p_q4_i8_m32_        = load_p("gemm_q4_int8_nax_m32");
+        p_q4_i8_sk_m32_     = load_p("gemm_q4_int8_nax_sk_m32");
+        p_lora_a_sk_        = load_p("gemm_bf16_lora_a_sk");
+        p_gdn_rec_solodraft_4dv_ = load_p("gdn_recurrence_f32_solodraft_4dv");
+        p_rms_norm_i8g32_   = load_p("rms_norm_bf16_i8g32");
+        p_q4_i8_bk128_m32_  = load_p("gemm_q4_int8_bk128_m32");
+        p_q4_i8_bk128_sk_m32_ = load_p("gemm_q4_int8_bk128_sk_m32");
+        p_mlx8_bn64_sk_m32_ = load_p("gemm_mlx8_bn64_bk64_sk_m32");
+        p_q4_i8_bk64_db_m32_ = load_p("gemm_q4_int8_bk64_db_m32");
+        p_q4_i8_bk64_db_sk_m32_ = load_p("gemm_q4_int8_bk64_db_sk_m32");
 
-        if (!p_first_touch_ || !p_mlx8_mb_ || !p_mlx8_bn32_m8_ || !p_mlx8_bn16_m8_ || !p_mlx8_bn32_sk_m8_ || !p_gdn_conv_pf_ || !p_gdn_rec_4dv_ || !p_fa_prefill_ || !p_df_sdpa_batch_) return false;
-        at_ = mm_argtable_create(ctx_, 16);
+        if (!p_first_touch_ || !p_mlx8_mb_ || !p_mlx8_bn32_m8_ || !p_mlx8_bn16_m8_ || !p_mlx8_bn32_sk_m8_ || !p_gdn_conv_pf_ || !p_gdn_rec_4dv_ || !p_gdn_wy_prep_ || !p_gdn_wy_scan_ || !p_mlx8_i8_128_ || !p_fa_prefill_ || !p_df_sdpa_batch_ || !p_lt_scores_ || !p_gdn_rec_solo_ || !p_q4_i8_sk_m32_ || !p_lora_a_sk_ || !p_rms_norm_i8g32_ || !p_q4_i8_bk128_sk_m32_ || !p_mlx8_bn64_sk_m32_ || !p_q4_i8_bk64_db_sk_m32_) return false;
+        at_ = mm_argtable_create(ctx_, 31);
 
-        w_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, 40ull << 30, false, false);
+        w_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, 30ull << 30, false, false);
         if (!weights_.load(model_dir, dflash_dir, *w_arena_, p_first_touch_)) return false;
 
         build_layer_maps();
 
-        s_arena_ = std::make_unique<MetalArena>(ctx_, 2ull << 30, 0, false, false);
+        s_arena_ = std::make_unique<MetalArena>(ctx_, 512ull << 20, 10800ull << 20, false, false);
         alloc_runtime_buffers();
         s_arena_->commit_and_first_touch(p_first_touch_);
 
-        // Lazy GPU-resident prefix pool (committed to residency, NOT first-touched -> 0 RSS/0 ms at cold start!)
-        p_arena_ = std::make_unique<MetalArena>(ctx_, 512ull << 20, 0, false, false);
-        alloc_prefix_pool();
-        mm_residency_commit(ctx_);
+        std::string solo_dir = solospec_dir;
+        if (solo_dir.empty()) {
+            if (const char* es = std::getenv("QWEN38_SOLOSPEC_DIR")) solo_dir = es;
+        }
+        if (const char* eq = std::getenv("QWEN38_SOLOSPEC_Q4_DRAFT")) solo_q4_draft_ = (std::atoi(eq) != 0);
+        if (const char* dm = std::getenv("QWEN38_DRAFT_MODE")) {
+            std::string m(dm);
+            if (m == "solospec") draft_mode_ = 2;
+            else if (m == "dflash2") draft_mode_ = 1;
+            else if (m == "none") draft_mode_ = 0;
+            else draft_mode_ = 3; // auto
+        }
+        if (!solo_dir.empty()) {
+            size_t solo_hint = solo_q4_draft_ ? (16ull << 30) : (1ull << 30);
+            solo_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, solo_hint, false, false);
+            if (weights_.load_solospec(solo_dir, solo_q4_draft_, *solo_arena_, p_first_touch_)) {
+                init_solospec_gpu();
+            } else {
+                solo_arena_.reset();
+            }
+        }
+
+        // True Lazy GPU-resident prefix pool (allocates Metal slabs per slot only on first prefix save -> 0 wired bytes until needed!)
+        p_arena_ = std::make_unique<MetalArena>(ctx_, 256ull << 20, 0, false, false);
+        for (uint32_t pi = 0; pi < MAX_PREFIX_SLOTS; ++pi) {
+            prefix_pool_[pi].len = 0; prefix_pool_[pi].df_len = 0; prefix_pool_[pi].lru_seq = 0;
+            prefix_pool_[pi].allocated = false;
+            prefix_pool_[pi].tokens.clear();
+        }
 
         if (const char* et = std::getenv("QWEN38_DFLASH_TAU")) dflash_tau_ = std::strtof(et, nullptr);
         if (const char* ed = std::getenv("QWEN38_NO_DFLASH")) if (std::atoi(ed) != 0) dflash_enabled_ = false;
@@ -236,19 +343,28 @@ public:
             int v = std::atoi(sk);
             split_k_ = (uint32_t)std::max(1, std::min(8, v));
         }
+        if (const char* wy = std::getenv("QWEN38_GDN_WY")) use_gdn_wy_ = (std::atoi(wy) != 0);
+        if (const char* pm = std::getenv("QWEN38_PREFILL_MODE")) prefill_mode_ = std::atoi(pm);
+        if (const char* st = std::getenv("QWEN38_SOLO_TRACE")) solo_trace_ = (std::atoi(st) != 0);
+        if (const char* ng = std::getenv("QWEN38_NGRAM")) ngram_enabled_ = (std::atoi(ng) != 0);
 
         auto t1 = std::chrono::steady_clock::now();
-        fprintf(stderr, "[qwen38] Ready in %.2fs (weights=%.2f GiB, runtime=%.2f GiB, dflash2=%s, tree_br=%u, max_ctx=%u, slots=%u)\n",
+        fprintf(stderr, "[qwen38] Ready in %.2fs (weights=%.2f GiB, solo=%.2f GiB, runtime=%.2f GiB, solospec=%s, dflash2=%s, tree_br=%u, max_ctx=%u, slots=%u)\n",
                 std::chrono::duration<double>(t1 - t0).count(),
                 (double)w_arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
+                solo_arena_ ? ((double)solo_arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0)) : 0.0,
                 (double)s_arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
+                solospec_enabled() ? (weights_.solo.q4_draft ? "ON(Q4)" : "ON(MLX8)") : "OFF",
                 dflash_enabled() ? "ON" : "OFF", max_tree_br_, max_ctx_, num_slots_);
         return true;
     }
 
     uint32_t max_ctx() const { return max_ctx_; }
     uint32_t seq_len(int slot) const { return slot_seq_len_[slot]; }
-    bool dflash_enabled() const { return dflash_enabled_ && weights_.dflash.loaded; }
+    uint32_t df_len(int slot) const { return slot_df_len_[slot]; }
+    bool ngram_enabled() const { return ngram_enabled_; }
+    bool solospec_enabled() const { return (draft_mode_ == 2 || draft_mode_ == 3) && weights_.solo.loaded; }
+    bool dflash_enabled() const { return (draft_mode_ == 1 || draft_mode_ == 3) && dflash_enabled_ && weights_.dflash.loaded; }
     const DFlashStats& dflash_stats() const { return df_stats_; }
     const float* last_logits(uint32_t row = 0) const {
         return static_cast<const float*>(s_logits_.cpu_ptr) + (uint64_t)row * Qwen38Config::VOCAB_SIZE;
@@ -260,6 +376,10 @@ public:
         pending_df_cnt_[slot] = 0;
         pending_gdn_commit_[slot] = 0;
         pending_gdn_row_off_[slot] = 0;
+        pending_tree_kv_cnt_[slot] = 0;
+        pending_solo_cnt_[slot] = 0;
+        pending_solo_df_cnt_[slot] = 0;
+        ngram_cooldown_[slot] = 0;
         gdn_cur_buf_[slot] = 0;
         slot_acc_num_[slot] = 3.0f;
         slot_conf_den_[slot] = 3.1f;
@@ -285,12 +405,29 @@ public:
     struct FilteredDist { std::vector<std::pair<int32_t, float>> items; };
     static FilteredDist build_filtered_dist(const float* logits, uint32_t V, float temp, int32_t top_k, float top_p) {
         FilteredDist d;
-        float max_l = -INFINITY;
-        for (uint32_t i = 0; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+        uint32_t i = 0;
+        for (; i + 4u <= V; i += 4u) {
+            float v0 = logits[i], v1 = logits[i + 1u], v2 = logits[i + 2u], v3 = logits[i + 3u];
+            if (v0 > m0) m0 = v0;
+            if (v1 > m1) m1 = v1;
+            if (v2 > m2) m2 = v2;
+            if (v3 > m3) m3 = v3;
+        }
+        float max_l = std::max(std::max(m0, m1), std::max(m2, m3));
+        for (; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
         float inv_t = 1.0f / std::max(temp, 1e-5f);
         float thresh = max_l - 18.0f * std::max(temp, 1e-5f);
         d.items.reserve(256);
-        for (uint32_t i = 0; i < V; ++i) {
+        i = 0;
+        for (; i + 4u <= V; i += 4u) {
+            float v0 = logits[i], v1 = logits[i + 1u], v2 = logits[i + 2u], v3 = logits[i + 3u];
+            if (v0 >= thresh) d.items.emplace_back((int32_t)i, std::exp((v0 - max_l) * inv_t));
+            if (v1 >= thresh) d.items.emplace_back((int32_t)(i + 1u), std::exp((v1 - max_l) * inv_t));
+            if (v2 >= thresh) d.items.emplace_back((int32_t)(i + 2u), std::exp((v2 - max_l) * inv_t));
+            if (v3 >= thresh) d.items.emplace_back((int32_t)(i + 3u), std::exp((v3 - max_l) * inv_t));
+        }
+        for (; i < V; ++i) {
             if (logits[i] >= thresh) d.items.emplace_back((int32_t)i, std::exp((logits[i] - max_l) * inv_t));
         }
         std::sort(d.items.begin(), d.items.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
@@ -312,6 +449,19 @@ public:
     static float dist_prob(const FilteredDist& d, int32_t tok) {
         for (const auto& kv : d.items) if (kv.first == tok) return kv.second;
         return 0.0f;
+    }
+    static FilteredDist residual_dist(const FilteredDist& p, const FilteredDist& q) {
+        FilteredDist r;
+        r.items.reserve(p.items.size());
+        double z = 0.0;
+        for (const auto& kv : p.items) {
+            float diff = kv.second - dist_prob(q, kv.first);
+            if (diff > 0.0f) { r.items.emplace_back(kv.first, diff); z += diff; }
+        }
+        if (z <= 1e-12 || r.items.empty()) return p;
+        float inv_z = (float)(1.0 / z);
+        for (auto& kv : r.items) kv.second *= inv_z;
+        return r;
     }
     static int32_t sample_dist(const FilteredDist& d, uint64_t& rng) {
         if (d.items.empty()) return 0;
@@ -400,13 +550,12 @@ public:
         }
 
         uint32_t pos = matched;
-        uint32_t df_need_from = (N > DF_RING) ? (N - DF_RING) : 0u;
+        constexpr uint32_t DF_PF_WIN = 512u;
+        uint32_t df_need_from = (N > DF_PF_WIN) ? (N - DF_PF_WIN) : 0u;
         bool want_df = init_dflash && dflash_enabled();
         if (want_df && slot_df_len_[slot] < df_need_from) slot_df_len_[slot] = df_need_from;
 
-        // Move 37 R3 Dual-Checkpoint Prefix Cache (64-tok NAX-aligned): on long prompts (N >= 512),
-        // checkpoint at snap_pos = floor((N - 96) / 64) * 64 via GPU blit (1-3 ms!), so warm follow-ups
-        // with a different suffix hit ~98-99% cache even when N lands past a PREFILL_CHUNK boundary!
+        // Move 37 R4 Dual-Checkpoint Prefix Cache + DF_PF_WIN=512 + Deferred Final-Chunk DFlash2 Ingest!
         const uint32_t snap_pos = (N >= 512u) ? (((N - 96u) / 64u) * 64u) : 0u;
         int32_t first_argmax = 0;
         while (pos < N) {
@@ -422,7 +571,14 @@ public:
             if (cap_df) {
                 uint32_t keep_off = (pos < df_need_from) ? (df_need_from - pos) : 0u;
                 uint32_t keep_cnt = chunk - keep_off;
-                dflash_ingest_captured(slot, keep_off, keep_cnt, pos + keep_off);
+                if (pos + chunk == N && !save_near_end) {
+                    // Defer final-chunk DFlash2 ingest until first decode step (emit token #1 immediately!)
+                    pending_df_row_off_[slot] = keep_off;
+                    pending_df_pos_[slot] = pos + keep_off;
+                    pending_df_cnt_[slot] = keep_cnt;
+                } else {
+                    dflash_ingest_captured(slot, keep_off, keep_cnt, pos + keep_off);
+                }
                 slot_df_len_[slot] = pos + chunk;
             }
             pos += chunk;
@@ -451,6 +607,607 @@ public:
         pending_snap_slot_[slot] = false;
         flush_slot_pending(slot);
         save_prefix_snapshot(slot);
+    }
+
+    // Prompt 4 Wave 2: Exact SoloSpec (101M Rank-128 LoRA + LiteTree + Q4_0 Turbo Draft + Untouched MLX8 Tree Verify!)
+    static void solospec_build_tree(
+        const float* scores, const int32_t* ids, int32_t root_tok,
+        int32_t out_tokens[32], int32_t out_parents[32], uint32_t out_depths[32]
+    ) {
+        constexpr int ROWS = 31, K = 20, NSLOT = 21, BUDGET = 32;
+        int32_t srank[ROWS][NSLOT][K];
+        float   sscore[ROWS][NSLOT][K];
+        for (int j = 0; j < ROWS; ++j) {
+            for (int s = 0; s < NSLOT; ++s) {
+                int ord[K];
+                const float* row = scores + (j * NSLOT + s) * K;
+                for (int c = 0; c < K; ++c) ord[c] = c;
+                std::sort(ord, ord + K, [&](int a, int b) {
+                    if (row[a] != row[b]) return row[a] > row[b];
+                    return a < b;
+                });
+                for (int p = 0; p < K; ++p) {
+                    srank[j][s][p]  = ord[p];
+                    sscore[j][s][p] = row[ord[p]];
+                }
+            }
+        }
+        out_tokens[0]  = root_tok;
+        out_parents[0] = -1;
+        out_depths[0]  = 0u;
+        double sc[BUDGET], cum[BUDGET];
+        int row[BUDGET], slot[BUDGET], ptr[BUDGET], rk[BUDGET];
+        for (int e = 0; e < BUDGET; ++e) {
+            sc[e] = -INFINITY; cum[e] = 0.0; row[e] = 0; slot[e] = 0; ptr[e] = 0; rk[e] = 0;
+        }
+        sc[0]   = (double)sscore[0][NSLOT - 1][0];
+        slot[0] = NSLOT - 1;
+        rk[0]   = srank[0][NSLOT - 1][0];
+
+        for (int node = 1; node < BUDGET; ++node) {
+            double mx = -INFINITY;
+            for (int e = 0; e < node; ++e) if (sc[e] > mx) mx = sc[e];
+            int best_off = BUDGET * K + K;
+            int w = 0;
+            for (int e = 0; e < node; ++e) {
+                if (sc[e] == mx) {
+                    int off = e * K + rk[e];
+                    if (off < best_off) { best_off = off; w = e; }
+                }
+            }
+            int rank = rk[w];
+            int r_w  = row[w], s_w = slot[w], p_w = ptr[w];
+            double c_w = cum[w];
+            int depth = r_w + 1;
+            out_tokens[node]  = ids[r_w * K + rank];
+            out_parents[node] = w;
+            out_depths[node]  = (uint32_t)depth;
+
+            int nxt = p_w + 1;
+            if (nxt < K) {
+                sc[w]  = c_w + (double)sscore[r_w][s_w][nxt];
+                rk[w]  = srank[r_w][s_w][nxt];
+                ptr[w] = nxt;
+            } else {
+                sc[w]  = -INFINITY;
+                ptr[w] = nxt;
+            }
+            cum[node]  = mx;
+            row[node]  = depth;
+            slot[node] = rank;
+            ptr[node]  = 0;
+            if (depth < ROWS) {
+                sc[node] = mx + (double)sscore[depth][rank][0];
+                rk[node] = srank[depth][rank][0];
+            } else {
+                sc[node] = -INFINITY;
+                rk[node] = 0;
+            }
+        }
+    }
+
+    static void build_hl_dfs_ops(const int32_t parents[32], SoloGdnParams& gp) {
+        std::vector<int> children[32];
+        int sub_sz[32];
+        for (int i = 0; i < 32; ++i) sub_sz[i] = 1;
+        for (int i = 1; i < 32; ++i) children[parents[i]].push_back(i);
+        for (int i = 31; i >= 1; --i) sub_sz[parents[i]] += sub_sz[i];
+        for (int i = 0; i < 32; ++i) {
+            if (children[i].size() > 1) {
+                std::sort(children[i].begin(), children[i].end(), [&](int a, int b) {
+                    return sub_sz[a] < sub_sz[b]; // light children first, heaviest LAST -> max stack depth <= 5!
+                });
+            }
+        }
+        gp.num_ops = 0;
+        uint32_t sp = 0;
+        auto dfs = [&](auto&& self, int u) -> void {
+            gp.ops[gp.num_ops] = 0u; gp.args[gp.num_ops] = (uint8_t)u; ++gp.num_ops; // STEP(u)
+            const auto& ch = children[u];
+            if (ch.empty()) return;
+            if (ch.size() == 1) { self(self, ch[0]); return; }
+            uint32_t my_slot = sp++;
+            gp.ops[gp.num_ops] = 1u; gp.args[gp.num_ops] = (uint8_t)my_slot; ++gp.num_ops; // PUSH(my_slot)
+            for (size_t i = 0; i + 1 < ch.size(); ++i) {
+                if (i > 0) { gp.ops[gp.num_ops] = 2u; gp.args[gp.num_ops] = (uint8_t)my_slot; ++gp.num_ops; } // LOAD
+                self(self, ch[i]);
+            }
+            gp.ops[gp.num_ops] = 2u; gp.args[gp.num_ops] = (uint8_t)my_slot; ++gp.num_ops; // LOAD before heaviest
+            --sp; // pop BEFORE recursing into heaviest child!
+            self(self, ch.back());
+        };
+        dfs(dfs, 0);
+    }
+
+    int32_t solospec_step_slot(
+        int slot, int32_t root_tok, float temp, int32_t top_k, float top_p,
+        uint64_t& rng, std::vector<int32_t>& emitted_out
+    ) {
+        constexpr uint32_t B = Qwen38Config::SOLO_BLOCK; // 32
+        constexpr uint32_t H = Qwen38Config::H;
+        constexpr uint32_t V = Qwen38Config::VOCAB_SIZE;
+        uint32_t start = slot_seq_len_[slot];
+        auto t_start = std::chrono::steady_clock::now();
+
+        // CB 1: Deferred commit + SoloSpec Draft Pass (B=32, LoRA ON, Q4_0 turbo or MLX8) + LiteTree Scoring!
+        int32_t* tids = static_cast<int32_t*>(s_tok_ids_.cpu_ptr);
+        tids[0] = root_tok;
+        for (uint32_t i = 1; i < B; ++i) tids[i] = (int32_t)Qwen38Config::SOLO_MASK_TOKEN;
+
+        SoloFaParams sfa_d{};
+        sfa_d.B = B; sfa_d.slot = (uint32_t)slot; sfa_d.start_pos = start;
+        sfa_d.q_heads = Qwen38Config::FA_Q_HEADS; sfa_d.kv_heads = Qwen38Config::FA_KV_HEADS;
+        sfa_d.qkv_dim = Qwen38Config::FA_QKV_DIM; sfa_d.max_ctx = max_ctx_; sfa_d.slot_stride = fa_kv_stride_;
+        sfa_d.rope_theta = Qwen38Config::ROPE_THETA; sfa_d.eps = Qwen38Config::RMS_EPS; sfa_d.scale = 0.0625f;
+        for (uint32_t i = 0; i < B; ++i) { sfa_d.depths[i] = i; sfa_d.anc_mask[i] = 0xFFFFFFFFu; }
+
+        SoloGdnParams sgdn_d{};
+        sgdn_d.B = B; sgdn_d.slot = (uint32_t)slot; sgdn_d.in_buf = (uint32_t)gdn_cur_buf_[slot];
+        sgdn_d.num_slots = num_slots_; sgdn_d.conv_dim = Qwen38Config::GDN_CONV_DIM;
+        sgdn_d.stride_all = Qwen38Config::GDN_IN_ALL_DIM; sgdn_d.conv_stride = gdn_conv_stride_;
+        sgdn_d.ssm_stride = gdn_ssm_stride_; sgdn_d.eps = Qwen38Config::RMS_EPS;
+        sgdn_d.num_ops = B;
+        for (uint32_t i = 0; i < B; ++i) {
+            sgdn_d.anc3[i][0] = (int8_t)((int)i - 3);
+            sgdn_d.anc3[i][1] = (int8_t)((int)i - 2);
+            sgdn_d.anc3[i][2] = (int8_t)((int)i - 1);
+            sgdn_d.ops[i] = 0u; sgdn_d.args[i] = (uint8_t)i;
+        }
+
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        encode_flush_all_pending();
+        {
+            EmbedParams ep{B, H};
+            mm_enc_set_pipeline(ctx_, p_embed_);
+            mm_argtable_set_addr(at_, 0, s_tok_ids_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, weights_.embed_tokens.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_hidden_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &ep, sizeof(ep)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+        for (int l = 0; l < (int)Qwen38Config::NUM_LAYERS; ++l) {
+            encode_solo_layer(l, /*is_draft=*/true, sfa_d, sgdn_d);
+        }
+        enc_rms_norm(s_hidden_.gpu_addr, weights_.final_norm.gpu_addr, s_norm_.gpu_addr, B, H);
+        mm_enc_barrier(ctx_);
+
+        // Draft LM head on rows 1..31 (31 rows!)
+        uint64_t norm_rows1 = s_norm_.gpu_addr + (size_t)H * 2;
+        if (weights_.solo.q4_draft) {
+            enc_quant_int8_g32(norm_rows1, 31u, H);
+            mm_enc_barrier(ctx_);
+            enc_q4_int8_linear_prequant(weights_.solo.lm_head_q4, 0, s_logits_.gpu_addr, 31u, 0u, false);
+        } else {
+            enc_mlx8_linear(norm_rows1, weights_.lm_head, 0, s_logits_.gpu_addr, 31u, 0u);
+        }
+        // In parallel: RMSNorm(eps=1e-5) on hidden[1..31] for LiteTree!
+        {
+            SoloVocabParams vp{31u, H, 512u, 0u};
+            mm_enc_set_pipeline(ctx_, p_solo_rms1e5_);
+            mm_argtable_set_addr(at_, 0, norm_rows1);
+            mm_argtable_set_addr(at_, 1, s_lt_norm_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, mm_push_constants(ctx_, &vp, sizeof(vp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 31u, 1, 1, 256, 1, 1);
+        }
+        mm_enc_barrier(ctx_);
+
+        // Top-20 exact log_softmax (stage 1) + LiteTree Wh projection [31, 512] in parallel!
+        uint32_t chunks = (V + 1023u) / 1024u;
+        SoloTopkParams tkp{31u, V, chunks, Qwen38Config::SOLO_MASK_TOKEN};
+        uint64_t tkpa = mm_push_constants(ctx_, &tkp, sizeof(tkp));
+        {
+            mm_enc_set_pipeline(ctx_, p_solo_topk1_);
+            mm_argtable_set_addr(at_, 0, s_logits_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, s_solo_topk_pv_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_solo_topk_pi_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, s_solo_topk_pmax_.gpu_addr);
+            mm_argtable_set_addr(at_, 4, s_solo_topk_psum_.gpu_addr);
+            mm_argtable_set_addr(at_, 5, tkpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, chunks, 31u, 1, 256, 1, 1);
+        }
+        {
+            Mlx8Params mp{31u, 512u, H, 0u}; // F32 output -> s_lt_raw_
+            mm_enc_set_pipeline(ctx_, p_bf16_m32_solo_);
+            mm_argtable_set_addr(at_, 0, s_lt_norm_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, weights_.solo.lt_Wh.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_lt_raw_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, s_lt_raw_.gpu_addr);
+            mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &mp, sizeof(mp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, (512u + 63u) >> 6, 1u, 1, 128, 1, 1);
+        }
+        mm_enc_barrier(ctx_);
+
+        // Top-20 stage 2 + LiteTree LayerNorm + mix in parallel!
+        {
+            mm_enc_set_pipeline(ctx_, p_solo_topk2_);
+            mm_argtable_set_addr(at_, 0, s_solo_topk_pv_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, s_solo_topk_pi_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_solo_topk_pmax_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, s_solo_topk_psum_.gpu_addr);
+            mm_argtable_set_addr(at_, 4, s_solo_lp_.gpu_addr);
+            mm_argtable_set_addr(at_, 5, s_solo_ids_.gpu_addr);
+            mm_argtable_set_addr(at_, 6, s_solo_none0_.gpu_addr);
+            mm_argtable_set_addr(at_, 7, tkpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 31u, 1, 1, 256, 1, 1);
+        }
+        {
+            mm_enc_set_pipeline(ctx_, p_lt_ln_mw_);
+            mm_argtable_set_addr(at_, 0, s_lt_raw_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, weights_.solo.lt_mix.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_lt_hp_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, s_lt_mhm_.gpu_addr);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 31u, 1, 1, 256, 1, 1);
+        }
+        mm_enc_barrier(ctx_);
+
+        // LiteTree Head Scores [31, 21, 20]
+        {
+            const auto& S = weights_.solo;
+            LiteTreeScoreParams lsp{root_tok};
+            mm_enc_set_pipeline(ctx_, p_lt_scores_);
+            mm_argtable_set_addr(at_,  0, s_solo_ids_.gpu_addr);
+            mm_argtable_set_addr(at_,  1, s_solo_lp_.gpu_addr);
+            mm_argtable_set_addr(at_,  2, s_solo_none0_.gpu_addr);
+            mm_argtable_set_addr(at_,  3, S.lt_W1_rowT.gpu_addr);
+            mm_argtable_set_addr(at_,  4, S.lt_b1.gpu_addr);
+            mm_argtable_set_addr(at_,  5, s_lt_mhm_.gpu_addr);
+            mm_argtable_set_addr(at_,  6, s_lt_hp_.gpu_addr);
+            mm_argtable_set_addr(at_,  7, S.lt_g.gpu_addr);
+            mm_argtable_set_addr(at_,  8, S.lt_gh.gpu_addr);
+            mm_argtable_set_addr(at_,  9, S.lt_W1_slotT.gpu_addr);
+            mm_argtable_set_addr(at_, 10, S.lt_w_plp.gpu_addr);
+            mm_argtable_set_addr(at_, 11, S.lt_W1_pinT.gpu_addr);
+            mm_argtable_set_addr(at_, 12, S.lt_W2T.gpu_addr);
+            mm_argtable_set_addr(at_, 13, S.lt_b2.gpu_addr);
+            mm_argtable_set_addr(at_, 14, S.lt_q_nxt.gpu_addr);
+            mm_argtable_set_addr(at_, 15, S.lt_q_prv.gpu_addr);
+            mm_argtable_set_addr(at_, 16, S.lt_log_a.gpu_addr);
+            mm_argtable_set_addr(at_, 17, S.lt_T.gpu_addr);
+            mm_argtable_set_addr(at_, 18, S.lt_unary.gpu_addr);
+            mm_argtable_set_addr(at_, 19, S.lt_eq.gpu_addr);
+            mm_argtable_set_addr(at_, 20, S.lt_parent.gpu_addr);
+            mm_argtable_set_addr(at_, 21, S.lt_child.gpu_addr);
+            mm_argtable_set_addr(at_, 22, S.lt_bn.gpu_addr);
+            mm_argtable_set_addr(at_, 23, s_lt_scores_.gpu_addr);
+            mm_argtable_set_addr(at_, 24, mm_push_constants(ctx_, &lsp, sizeof(lsp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 31u, 21u, 1, 128, 1, 1);
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+        auto t_after_draft = std::chrono::steady_clock::now();
+
+        // CPU (0.03 ms): Exact best-first 32-node tree + ancestry masks + Heavy-Light DFS bytecode!
+        int32_t  tree_tokens[32], tree_parents[32];
+        uint32_t tree_depths[32];
+        solospec_build_tree(static_cast<const float*>(s_lt_scores_.cpu_ptr),
+                            static_cast<const int32_t*>(s_solo_ids_.cpu_ptr),
+                            root_tok, tree_tokens, tree_parents, tree_depths);
+
+        SoloFaParams sfa_v = sfa_d;
+        sfa_v.depths[0] = 0u; sfa_v.anc_mask[0] = 1u;
+        for (uint32_t i = 1; i < B; ++i) {
+            sfa_v.depths[i]   = tree_depths[i];
+            sfa_v.anc_mask[i] = sfa_v.anc_mask[tree_parents[i]] | (1u << i);
+        }
+
+        SoloGdnParams sgdn_v = sgdn_d;
+        for (uint32_t i = 0; i < B; ++i) {
+            int p1 = tree_parents[i];
+            int p2 = (p1 >= 0) ? tree_parents[p1] : -1;
+            int p3 = (p2 >= 0) ? tree_parents[p2] : -1;
+            if (p1 < 0)      { sgdn_v.anc3[i][0] = -3; sgdn_v.anc3[i][1] = -2; sgdn_v.anc3[i][2] = -1; }
+            else if (p2 < 0) { sgdn_v.anc3[i][0] = -2; sgdn_v.anc3[i][1] = -1; sgdn_v.anc3[i][2] = (int8_t)p1; }
+            else if (p3 < 0) { sgdn_v.anc3[i][0] = -1; sgdn_v.anc3[i][1] = (int8_t)p2; sgdn_v.anc3[i][2] = (int8_t)p1; }
+            else             { sgdn_v.anc3[i][0] = (int8_t)p3; sgdn_v.anc3[i][1] = (int8_t)p2; sgdn_v.anc3[i][2] = (int8_t)p1; }
+        }
+        build_hl_dfs_ops(tree_parents, sgdn_v);
+
+        // CB 2: 100% Untouched MLX8 Target Tree Verify Pass (LoRA OFF)!
+        std::memcpy(s_tok_ids_.cpu_ptr, tree_tokens, B * sizeof(int32_t));
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        {
+            EmbedParams ep{B, H};
+            mm_enc_set_pipeline(ctx_, p_embed_);
+            mm_argtable_set_addr(at_, 0, s_tok_ids_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, weights_.embed_tokens.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_hidden_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &ep, sizeof(ep)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+        for (int l = 0; l < (int)Qwen38Config::NUM_LAYERS; ++l) {
+            encode_solo_layer(l, /*is_draft=*/false, sfa_v, sgdn_v);
+        }
+        enc_rms_norm(s_hidden_.gpu_addr, weights_.final_norm.gpu_addr, s_norm_.gpu_addr, B, H);
+        mm_enc_barrier(ctx_);
+        enc_mlx8_linear(s_norm_.gpu_addr, weights_.lm_head, 0, s_logits_.gpu_addr, B, 0u);
+        mm_enc_barrier(ctx_);
+        if (temp <= 0.0f) enc_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, s_out_margin_.gpu_addr, B);
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+        auto t_after_ver = std::chrono::steady_clock::now();
+
+        // Exact Tree Walk: Greedy (T=0, 100% bit-exact to AR!) or Sample-and-Match (T>0, 100% exact target distribution!)
+        uint8_t acc_nodes[32];
+        uint32_t n_commit = 0u;
+        int cur = 0;
+        acc_nodes[n_commit++] = 0u;
+        int32_t bonus = 0;
+        const int32_t* targ = static_cast<const int32_t*>(s_out_tok_.cpu_ptr);
+
+        while (true) {
+            int32_t pred = 0;
+            if (temp <= 0.0f) {
+                pred = targ[cur];
+            } else {
+                auto p_dist = build_filtered_dist(last_logits((uint32_t)cur), V, temp, top_k, top_p);
+                pred = sample_dist(p_dist, rng);
+            }
+            int next_node = -1;
+            for (int c = cur + 1; c < (int)B; ++c) {
+                if (tree_parents[c] == cur && tree_tokens[c] == pred) { next_node = c; break; }
+            }
+            if (next_node >= 0) {
+                emitted_out.push_back(pred);
+                acc_nodes[n_commit++] = (uint8_t)next_node;
+                cur = next_node;
+            } else {
+                bonus = pred;
+                emitted_out.push_back(bonus);
+                break;
+            }
+        }
+
+        // Defer exact path commit to next step (0 wasted latency before emitting tokens!)
+        pending_solo_cnt_[slot] = n_commit;
+        pending_solo_pos_[slot] = start;
+        std::memcpy(pending_solo_nodes_[slot], acc_nodes, n_commit);
+        slot_seq_len_[slot] = start + n_commit;
+        if (weights_.dflash.loaded) {
+            pending_solo_df_cnt_[slot] = n_commit;
+            slot_df_len_[slot] = start + n_commit;
+        }
+        slot_tokens_[slot].push_back(root_tok);
+        for (uint32_t i = 0; i + 1u < n_commit; ++i) slot_tokens_[slot].push_back(emitted_out[i]);
+
+        df_stats_.cycles += 1;
+        df_stats_.proposed += 31;
+        df_stats_.accepted += (n_commit - 1u);
+        df_stats_.emitted += n_commit;
+        if (solo_trace_) {
+            double dm = std::chrono::duration<double, std::milli>(t_after_draft - t_start).count();
+            double vm = std::chrono::duration<double, std::milli>(t_after_ver - t_after_draft).count();
+            fprintf(stderr, "[solospec] pos=%u draft=%.2fms ver=%.2fms n_commit=%u (acc=%u) max_depth=%u\n",
+                    start, dm, vm, n_commit, n_commit - 1u, tree_depths[31]);
+        }
+        return bonus;
+    }
+
+    // Prompt 4 Wave 3A: Zero-Cost Prompt-Lookup N-Gram Hybrid Drafting (0.00ms draft -> 350-700+ tok/s on file edits/refactors!)
+    // Returns true if an exact 4-gram match (>=6 continuation tokens) was found and verified 100% losslessly; false otherwise!
+    bool ngram_try_step_slot(
+        int slot, int32_t root_tok, float temp, int32_t top_k, float top_p,
+        uint64_t& rng, std::vector<int32_t>& emitted_out, int32_t& bonus_out
+    ) {
+        if (!ngram_enabled_) return false;
+        if (ngram_cooldown_[slot] > 0) { --ngram_cooldown_[slot]; return false; }
+        const auto& hist = slot_tokens_[slot];
+        const size_t L = hist.size();
+        if (L < 16) return false;
+        const int32_t k0 = hist[L - 4], k1 = hist[L - 3], k2 = hist[L - 2], k3 = hist[L - 1], k4 = root_tok;
+        const size_t scan_lo = (L > 16384) ? (L - 16384) : 0;
+        size_t match_end = 0;
+        bool found = false;
+        for (size_t i = L - 5; i > scan_lo; --i) {
+            size_t idx = i - 1;
+            if (hist[idx + 4] == k4 && hist[idx + 3] == k3 && hist[idx + 2] == k2 && hist[idx + 1] == k1 && hist[idx] == k0) {
+                size_t avail = L - (idx + 5);
+                if (avail >= 8) {
+                    match_end = idx + 5;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) return false;
+
+        constexpr uint32_t B = Qwen38Config::SOLO_BLOCK; // 32
+        constexpr uint32_t H = Qwen38Config::H;
+        constexpr uint32_t V = Qwen38Config::VOCAB_SIZE;
+        uint32_t K_ng = (uint32_t)std::min<size_t>(L - match_end, B - 1u);
+        uint32_t start = slot_seq_len_[slot];
+
+        int32_t chain_toks[32];
+        chain_toks[0] = root_tok;
+        for (uint32_t i = 0; i < K_ng; ++i) chain_toks[1u + i] = hist[match_end + i];
+        for (uint32_t i = 1u + K_ng; i < B; ++i) chain_toks[i] = root_tok;
+
+        SoloFaParams sfa_v{};
+        sfa_v.B = B; sfa_v.slot = (uint32_t)slot; sfa_v.start_pos = start;
+        sfa_v.q_heads = Qwen38Config::FA_Q_HEADS; sfa_v.kv_heads = Qwen38Config::FA_KV_HEADS;
+        sfa_v.qkv_dim = Qwen38Config::FA_QKV_DIM; sfa_v.max_ctx = max_ctx_; sfa_v.slot_stride = fa_kv_stride_;
+        sfa_v.rope_theta = Qwen38Config::ROPE_THETA; sfa_v.eps = Qwen38Config::RMS_EPS; sfa_v.scale = 0.0625f;
+        for (uint32_t i = 0; i < B; ++i) {
+            sfa_v.depths[i]   = i;
+            sfa_v.anc_mask[i] = (i == 31u) ? 0xFFFFFFFFu : ((1u << (i + 1u)) - 1u);
+        }
+
+        SoloGdnParams sgdn_v{};
+        sgdn_v.B = B; sgdn_v.slot = (uint32_t)slot; sgdn_v.in_buf = (uint32_t)gdn_cur_buf_[slot];
+        sgdn_v.num_slots = num_slots_; sgdn_v.conv_dim = Qwen38Config::GDN_CONV_DIM;
+        sgdn_v.stride_all = Qwen38Config::GDN_IN_ALL_DIM; sgdn_v.conv_stride = gdn_conv_stride_;
+        sgdn_v.ssm_stride = gdn_ssm_stride_; sgdn_v.eps = Qwen38Config::RMS_EPS;
+        sgdn_v.num_ops = B;
+        for (uint32_t i = 0; i < B; ++i) {
+            sgdn_v.anc3[i][0] = (int8_t)((int)i - 3);
+            sgdn_v.anc3[i][1] = (int8_t)((int)i - 2);
+            sgdn_v.anc3[i][2] = (int8_t)((int)i - 1);
+            sgdn_v.ops[i] = 0u; sgdn_v.args[i] = (uint8_t)i;
+        }
+
+        // Single 100% Untouched MLX8 Target Verify CB (0.00ms draft cost!)
+        std::memcpy(s_tok_ids_.cpu_ptr, chain_toks, B * sizeof(int32_t));
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        encode_flush_all_pending();
+        {
+            EmbedParams ep{B, H};
+            mm_enc_set_pipeline(ctx_, p_embed_);
+            mm_argtable_set_addr(at_, 0, s_tok_ids_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, weights_.embed_tokens.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_hidden_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &ep, sizeof(ep)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+        for (int l = 0; l < (int)Qwen38Config::NUM_LAYERS; ++l) {
+            encode_solo_layer(l, /*is_draft=*/false, sfa_v, sgdn_v, /*linear_4dv=*/true);
+        }
+        enc_rms_norm(s_hidden_.gpu_addr, weights_.final_norm.gpu_addr, s_norm_.gpu_addr, B, H);
+        mm_enc_barrier(ctx_);
+        enc_mlx8_linear(s_norm_.gpu_addr, weights_.lm_head, 0, s_logits_.gpu_addr, B, 0u);
+        mm_enc_barrier(ctx_);
+        if (temp <= 0.0f) enc_argmax(s_logits_.gpu_addr, s_out_tok_.gpu_addr, s_out_margin_.gpu_addr, B);
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+
+        // Exact 100% lossless linear chain verification (T=0 greedy or T>0 exact sample-and-match!)
+        uint8_t acc_nodes[32];
+        uint32_t n_commit = 0u;
+        acc_nodes[n_commit++] = 0u;
+        const int32_t* targ = static_cast<const int32_t*>(s_out_tok_.cpu_ptr);
+        int32_t bonus = 0;
+        for (uint32_t i = 0; i <= K_ng; ++i) {
+            int32_t pred = 0;
+            if (temp <= 0.0f) {
+                pred = targ[i];
+            } else {
+                auto p_dist = build_filtered_dist(last_logits(i), V, temp, top_k, top_p);
+                pred = sample_dist(p_dist, rng);
+            }
+            if (i < K_ng && chain_toks[i + 1u] == pred) {
+                emitted_out.push_back(pred);
+                acc_nodes[n_commit++] = (uint8_t)(i + 1u);
+            } else {
+                bonus = pred;
+                emitted_out.push_back(bonus);
+                break;
+            }
+        }
+        if (n_commit < 6u) ngram_cooldown_[slot] = 2u;
+
+        pending_solo_cnt_[slot] = n_commit;
+        pending_solo_pos_[slot] = start;
+        std::memcpy(pending_solo_nodes_[slot], acc_nodes, n_commit);
+        slot_seq_len_[slot] = start + n_commit;
+        if (weights_.dflash.loaded) {
+            pending_solo_df_cnt_[slot] = n_commit;
+            slot_df_len_[slot] = start + n_commit;
+        }
+        slot_tokens_[slot].push_back(root_tok);
+        for (uint32_t i = 0; i + 1u < n_commit; ++i) slot_tokens_[slot].push_back(emitted_out[i]);
+
+        df_stats_.cycles += 1;
+        df_stats_.proposed += K_ng;
+        df_stats_.accepted += (n_commit - 1u);
+        df_stats_.emitted += n_commit;
+        bonus_out = bonus;
+        return true;
+    }
+
+    void profile_solospec() {
+        if (!weights_.solo.loaded) return;
+        constexpr uint32_t B = 32u, H = Qwen38Config::H, I = Qwen38Config::INTER;
+        auto run_ms = [&](auto fn, int iters = 5) {
+            mm_cmd_begin(ctx_); mm_enc_begin(ctx_); fn(); mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
+            auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters; ++it) {
+                mm_cmd_begin(ctx_); mm_enc_begin(ctx_); fn(); mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
+            }
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+        };
+        const auto& L0 = weights_.layers[0];
+        const auto& Q0 = weights_.solo.q4_layers[0];
+        const auto& L3 = weights_.layers[3];
+        const auto& Q3 = weights_.solo.q4_layers[3];
+        double q4_in   = weights_.solo.q4_draft ? run_ms([&]() { enc_q4_int8_linear(s_norm_.gpu_addr, Q0.in_proj_all, 0, s_proj_.gpu_addr, B, 1u); }) : 0;
+        double q4_out  = weights_.solo.q4_draft ? run_ms([&]() { enc_q4_int8_linear(s_attn_out_.gpu_addr, Q0.out_proj, s_hidden_.gpu_addr, s_hidden_.gpu_addr, B, 3u); }) : 0;
+        double q4_qkv  = weights_.solo.q4_draft ? run_ms([&]() { enc_q4_int8_linear(s_norm_.gpu_addr, Q3.qkv_proj, 0, s_proj_.gpu_addr, B, 1u); }) : 0;
+        double q4_gu   = weights_.solo.q4_draft ? run_ms([&]() { enc_q4_int8_gu_silu(s_norm_.gpu_addr, Q0.gate_proj, Q0.up_proj, s_mlp_g_.gpu_addr, B); }) : 0;
+        double q4_dn   = weights_.solo.q4_draft ? run_ms([&]() { enc_q4_int8_linear(s_mlp_g_.gpu_addr, Q0.down_proj, s_hidden_.gpu_addr, s_hidden_.gpu_addr, B, 3u); }) : 0;
+        double q4_lm   = weights_.solo.q4_draft ? run_ms([&]() {
+            enc_quant_int8_g32(s_norm_.gpu_addr, 31u, H); mm_enc_barrier(ctx_);
+            enc_q4_int8_linear_prequant(weights_.solo.lm_head_q4, 0, s_logits_.gpu_addr, 31u, 0u, false);
+        }) : 0;
+        double q4_gu_nosk = weights_.solo.q4_draft ? run_ms([&]() {
+            Q8GemvParams p{B, Q0.gate_proj.N, Q0.gate_proj.K, 1u};
+            mm_enc_set_pipeline(ctx_, p_q4_bn32_m32_);
+            mm_argtable_set_addr(at_,0,s_norm_.gpu_addr); mm_argtable_set_addr(at_,1,Q0.gate_proj.w.gpu_addr);
+            mm_argtable_set_addr(at_,2,Q0.gate_proj.s.gpu_addr); mm_argtable_set_addr(at_,3,s_mlp_g_.gpu_addr);
+            mm_argtable_set_addr(at_,4,s_mlp_g_.gpu_addr); mm_argtable_set_addr(at_,5,mm_push_constants(ctx_,&p,sizeof(p)));
+            mm_enc_set_argtable(ctx_,at_); mm_enc_dispatch_tg(ctx_,(Q0.gate_proj.N+31u)>>5,1,1,128,1,1);
+        }) : 0;
+        double q4_g_nax64 = weights_.solo.q4_draft ? run_ms([&]() {
+            Q8GemvParams p{B, Q0.gate_proj.N, Q0.gate_proj.K, 1u};
+            mm_enc_set_pipeline(ctx_, p_q4_nax_m32_);
+            mm_argtable_set_addr(at_,0,s_norm_.gpu_addr); mm_argtable_set_addr(at_,1,Q0.gate_proj.w.gpu_addr);
+            mm_argtable_set_addr(at_,2,Q0.gate_proj.s.gpu_addr); mm_argtable_set_addr(at_,3,s_mlp_g_.gpu_addr);
+            mm_argtable_set_addr(at_,4,s_mlp_g_.gpu_addr); mm_argtable_set_addr(at_,5,mm_push_constants(ctx_,&p,sizeof(p)));
+            mm_enc_set_argtable(ctx_,at_); mm_enc_dispatch_tg(ctx_,(Q0.gate_proj.N+63u)>>6,1,1,128,1,1);
+        }) : 0;
+        double lora_ab = run_ms([&]() { enc_solo_lora_add(0, s_attn_out_.gpu_addr, s_hidden_.gpu_addr, B, 6144u); });
+        SoloGdnParams sg{}; sg.B=32; sg.num_slots=num_slots_; sg.conv_dim=10240; sg.stride_all=16480;
+        sg.conv_stride=gdn_conv_stride_; sg.ssm_stride=gdn_ssm_stride_; sg.eps=1e-6f; sg.num_ops=32;
+        for (int i=0;i<32;++i){ sg.ops[i]=0; sg.args[i]=i; }
+        double gdn_rec = run_ms([&]() {
+            mm_enc_set_pipeline(ctx_, p_gdn_rec_solo_);
+            mm_argtable_set_addr(at_,0,s_gdn_q_.gpu_addr); mm_argtable_set_addr(at_,1,s_gdn_k_.gpu_addr);
+            mm_argtable_set_addr(at_,2,s_gdn_v_.gpu_addr); mm_argtable_set_addr(at_,3,s_gdn_gb_.gpu_addr);
+            mm_argtable_set_addr(at_,4,gdn_ssm_[0].gpu_addr); mm_argtable_set_addr(at_,5,s_gdn_y_.gpu_addr);
+            mm_argtable_set_addr(at_,6,mm_push_constants(ctx_,&sg,sizeof(sg)));
+            mm_enc_set_argtable(ctx_,at_); mm_enc_dispatch_tg(ctx_,48,16,1,128,1,1);
+        });
+        double m8_gu = run_ms([&]() {
+            enc_mlx8_splitk_part(s_norm_.gpu_addr, L0.gate_proj, s_splitk_.gpu_addr, B, 1u, split_k_);
+            enc_mlx8_splitk_part(s_norm_.gpu_addr, L0.up_proj,   s_splitk2_.gpu_addr, B, 1u, split_k_);
+        });
+        double m8_dn = run_ms([&]() { enc_mlx8_linear(s_mlp_g_.gpu_addr, L0.down_proj, s_hidden_.gpu_addr, s_hidden_.gpu_addr, B, 3u); });
+        double m8_bn64_gu2 = run_ms([&]() {
+            SplitKParams sp{B, I, H, 1u, 2u}; uint64_t spa = mm_push_constants(ctx_,&sp,sizeof(sp));
+            mm_enc_set_pipeline(ctx_, p_mlx8_bn64_sk_m32_);
+            mm_argtable_set_addr(at_,0,s_norm_.gpu_addr); mm_argtable_set_addr(at_,1,L0.gate_proj.w.gpu_addr);
+            mm_argtable_set_addr(at_,2,L0.gate_proj.s.gpu_addr); mm_argtable_set_addr(at_,3,L0.gate_proj.b.gpu_addr);
+            mm_argtable_set_addr(at_,4,s_splitk_.gpu_addr); mm_argtable_set_addr(at_,5,spa);
+            mm_enc_set_argtable(ctx_,at_); mm_enc_dispatch_tg(ctx_,(I+63u)>>6,1,2,128,1,1);
+            mm_argtable_set_addr(at_,1,L0.up_proj.w.gpu_addr); mm_argtable_set_addr(at_,2,L0.up_proj.s.gpu_addr);
+            mm_argtable_set_addr(at_,3,L0.up_proj.b.gpu_addr); mm_argtable_set_addr(at_,4,s_splitk2_.gpu_addr);
+            mm_enc_set_argtable(ctx_,at_); mm_enc_dispatch_tg(ctx_,(I+63u)>>6,1,2,128,1,1);
+        });
+        double m8_bn64_dn4 = run_ms([&]() {
+            SplitKParams sp{B, H, I, 3u, 4u}; uint64_t spa = mm_push_constants(ctx_,&sp,sizeof(sp));
+            mm_enc_set_pipeline(ctx_, p_mlx8_bn64_sk_m32_);
+            mm_argtable_set_addr(at_,0,s_mlp_g_.gpu_addr); mm_argtable_set_addr(at_,1,L0.down_proj.w.gpu_addr);
+            mm_argtable_set_addr(at_,2,L0.down_proj.s.gpu_addr); mm_argtable_set_addr(at_,3,L0.down_proj.b.gpu_addr);
+            mm_argtable_set_addr(at_,4,s_splitk_.gpu_addr); mm_argtable_set_addr(at_,5,spa);
+            mm_enc_set_argtable(ctx_,at_); mm_enc_dispatch_tg(ctx_,(H+63u)>>6,1,4,128,1,1);
+        });
+        printf("=== SOLOSPEC B=32 PROFILE (SK=%u) ===\n", split_k_);
+        printf("  Q4_0(BK128): in=%.3f(x48=%.1f) out=%.3f(x64=%.1f) qkv=%.3f(x16=%.1f) gu=%.3f(x64=%.1f) dn=%.3f(x64=%.1f) lm=%.2f\n",
+               q4_in, q4_in*48, q4_out, q4_out*64, q4_qkv, q4_qkv*16, q4_gu, q4_gu*64, q4_dn, q4_dn*64, q4_lm);
+        printf("  MLX8 M=32: bn16_sk4 gu=%.3f dn=%.3f | bn64_db gu_sk2=%.3f dn_sk4=%.3f | LoRA=%.3f | gdn_rec=%.3f\n",
+               m8_gu, m8_dn, m8_bn64_gu2, m8_bn64_dn4, lora_ab, gdn_rec);
     }
 
     // Move 37 R3 Wave 2: Unified Bayes-Optimal Linear-Depth + Multi-Branch CandidateSelector Tree (BR in {1,2,4})!
@@ -551,18 +1308,21 @@ public:
             }
         }
 
-        // Unified Bayes-Optimal Decision: Global Argmax over {Linear k=0..7} U {Tree BR=2 (B=16), BR=4 (B=32)}!
-        struct AltCand { double ev; uint32_t sk; int32_t tok; };
-        AltCand cands[14];
-        int ncands = 0;
+        // Move 37 R4 Wave 2: Recursive Greedy Multi-Level Caterpillar Bayes Tree (BR in {1,2,4})
+        // + Exact Multi-Candidate Sequential Leviathan-Chen T>0 Verifier + Deferred GPU DMA win_br KV Commit!
+        struct ForkCand { double ev; uint32_t parent_br; uint32_t sk; int32_t tok; double p_hit; };
+        std::vector<ForkCand> cands;
+        cands.reserve(40);
         float cal = slot_cal_[slot];
         double best_rate = 1.0 / ((double)t_verify_ema_[1] + (double)t_prop_ema_);
         uint32_t eff_K = 0u;
         uint32_t n_br = 1u;
         double surv = 1.0, E1 = 1.0;
+        double br_surv[4][K];
 
         for (uint32_t j = 1u; j <= K; ++j) {
             uint32_t sk = j - 1u;
+            br_surv[0][sk] = surv;
             double pj = std::clamp((double)slot_confs[sk] * (double)cal, 0.02, 0.99);
             if (sk < K - 1u && max_tree_br_ >= 2u) {
                 double p_rej = 1.0 - pj;
@@ -571,7 +1331,7 @@ public:
                 for (int r = 0; r < 2; ++r) {
                     if (alt_ids[sk][r] != branches[0][1u + sk] && alt_probs[sk][r] > 1e-4) {
                         double p_hit = surv * p_rej * std::min(1.0, alt_probs[sk][r] / denom);
-                        cands[ncands++] = {p_hit * tail_ev, sk, alt_ids[sk][r]};
+                        cands.push_back({p_hit * tail_ev, 0u, sk, alt_ids[sk][r], p_hit});
                     }
                 }
             }
@@ -585,40 +1345,42 @@ public:
         }
         if (!use_bayes_pruner_) eff_K = K;
 
-        if (max_tree_br_ >= 2u && ncands >= 1) {
-            std::sort(cands, cands + ncands, [](const AltCand& a, const AltCand& b) { return a.ev > b.ev; });
-            double E2 = E1 + cands[0].ev;
-            double r2 = E2 / ((double)t_ver_2_ema_ + (double)t_prop_ema_);
-            double E4 = E2 + ((ncands >= 2) ? cands[1].ev : 0.0) + ((ncands >= 3) ? cands[2].ev : 0.0);
-            double r4 = E4 / ((double)t_ver_4_ema_ + (double)t_prop_ema_);
-            if (max_tree_br_ >= 4u && ncands >= 3 && r4 > r2 * 1.01 && r4 > best_rate * 1.015) {
-                n_br = 4u; eff_K = K;
-            } else if (r2 > best_rate * 1.01) {
-                n_br = 2u; eff_K = K;
-            }
-        }
-
-        // Build alt branches 1..n_br-1 on CPU (~0.04 ms, zero extra GPU draft pass!)
+        uint32_t br_split_sk[4] = {K, K, K, K};
+        FilteredDist br_split_q[4];
         uint64_t br_rng = rng ^ 0xA5A5A5A55A5A5A5Aull;
-        for (uint32_t bi = 1; bi < n_br; ++bi) {
-            uint32_t sp_sk = cands[bi - 1].sk;
-            int32_t  sp_tok = cands[bi - 1].tok;
+
+        auto build_branch = [&](uint32_t bi, const ForkCand& fc) {
+            uint32_t pbr = fc.parent_br;
+            uint32_t sp_sk = fc.sk;
+            br_split_sk[bi] = sp_sk;
             branches[bi][0] = anchor_tok;
             for (uint32_t sk = 0; sk < sp_sk; ++sk) {
-                branches[bi][1u + sk] = branches[0][1u + sk];
-                if (temp > 0.0f) q_dists[bi][sk] = q_dists[0][sk];
+                branches[bi][1u + sk] = branches[pbr][1u + sk];
+                if (temp > 0.0f) q_dists[bi][sk] = q_dists[pbr][sk];
+                br_surv[bi][sk] = br_surv[pbr][sk];
             }
+            int32_t sp_tok = fc.tok;
             branches[bi][1u + sp_sk] = sp_tok;
+            double cur_surv = fc.p_hit;
             int32_t pv = sp_tok;
             for (uint32_t sk = sp_sk + 1u; sk < K; ++sk) {
+                br_surv[bi][sk] = cur_surv;
                 std::pair<double, int32_t> sc[TOPK];
                 score_slot(sk, pv, sc);
+                double best_sc = sc[0].first;
+                double conf_sk = 0.5, raw_p = 0.5;
+                int32_t a0 = sc[1].second; double ap0 = 0.0;
                 if (temp <= 0.0f) {
+                    double sum_e = 0.0;
+                    for (uint32_t c = 0; c < TOPK; ++c) sum_e += std::exp(sc[c].first - best_sc);
+                    double inv_e = (sum_e > 0.0) ? (1.0 / sum_e) : 1.0;
                     branches[bi][1u + sk] = sc[0].second;
+                    raw_p = inv_e; conf_sk = inv_e;
+                    a0 = sc[1].second; ap0 = std::exp(sc[1].first - best_sc) * inv_e;
                     pv = sc[0].second;
                 } else {
                     double inv_t = 1.0 / std::max((double)temp, 1e-4);
-                    double best_sc = sc[0].first, sum_p = 0.0;
+                    double sum_p = 0.0;
                     q_dists[bi][sk].items.resize(TOPK);
                     for (uint32_t c = 0; c < TOPK; ++c) {
                         double pr = std::exp((sc[c].first - best_sc) * inv_t);
@@ -633,8 +1395,57 @@ public:
                         acc_p += q_dists[bi][sk].items[c].second;
                         if (u < acc_p) { pick = c; break; }
                     }
-                    branches[bi][1u + sk] = q_dists[bi][sk].items[pick].first;
-                    pv = branches[bi][1u + sk];
+                    int32_t ch = q_dists[bi][sk].items[pick].first;
+                    branches[bi][1u + sk] = ch;
+                    raw_p = (double)q_dists[bi][sk].items[pick].second;
+                    double simpson = 0.0;
+                    for (const auto& kv : q_dists[bi][sk].items) simpson += (double)kv.second * (double)kv.second;
+                    conf_sk = std::clamp(0.45 + 0.55 * simpson, 0.45, 0.99);
+                    for (uint32_t c = 0; c < TOPK; ++c) {
+                        if (q_dists[bi][sk].items[c].first != ch) { a0 = q_dists[bi][sk].items[c].first; ap0 = q_dists[bi][sk].items[c].second; break; }
+                    }
+                    pv = ch;
+                }
+                double pj = std::clamp(conf_sk * (double)cal, 0.02, 0.99);
+                if (sk < K - 1u && bi < 3u && ap0 > 1e-4) {
+                    double p_rej = 1.0 - pj;
+                    double denom = std::max(1e-3, 1.0 - raw_p);
+                    double tail_ev = 1.0 + 0.35 * (double)(K - 1u - sk);
+                    double p_hit = cur_surv * p_rej * std::min(1.0, ap0 / denom);
+                    cands.push_back({p_hit * tail_ev, bi, sk, a0, p_hit});
+                }
+                cur_surv *= pj;
+            }
+        };
+
+        auto pop_best_cand = [&]() -> ForkCand {
+            size_t best_i = 0;
+            for (size_t i = 1; i < cands.size(); ++i) if (cands[i].ev > cands[best_i].ev) best_i = i;
+            ForkCand res = cands[best_i];
+            cands.erase(cands.begin() + (ptrdiff_t)best_i);
+            return res;
+        };
+
+        if (max_tree_br_ >= 2u && !cands.empty()) {
+            ForkCand f1 = pop_best_cand();
+            double E2 = E1 + f1.ev;
+            double r2 = E2 / ((double)t_ver_2_ema_ + (double)t_prop_ema_);
+            if (r2 > best_rate * 1.01) {
+                n_br = 2u; eff_K = K;
+                build_branch(1u, f1);
+                if (max_tree_br_ >= 4u && cands.size() >= 2) {
+                    ForkCand f2 = pop_best_cand();
+                    double e3_est = f2.ev;
+                    double e4_est = 0.0;
+                    for (const auto& fc : cands) if (fc.ev > e4_est) e4_est = fc.ev;
+                    double E4 = E2 + e3_est + e4_est;
+                    double r4 = E4 / ((double)t_ver_4_ema_ + (double)t_prop_ema_);
+                    if (r4 > r2 * 1.015 && r4 > best_rate * 1.02) {
+                        n_br = 4u;
+                        build_branch(2u, f2);
+                        ForkCand f3 = pop_best_cand();
+                        build_branch(3u, f3);
+                    }
                 }
             }
         }
@@ -657,7 +1468,7 @@ public:
             }
             mm_cmd_begin(ctx_);
             mm_enc_begin(ctx_);
-            encode_target(B_tot, BS, slot, start, true, true, true, true);
+            encode_target(B_tot, BS, slot, start, true, true, true, true, 1u);
             mm_enc_end(ctx_);
             mm_cmd_submit_and_wait(ctx_, nullptr);
         }
@@ -679,115 +1490,112 @@ public:
             }
         }
 
-        // Exact Lossless Verification (bit-identical T=0 greedy & exact Leviathan-Chen T>0!)
+        // Exact General Multi-Level Tree Verification (100% lossless T=0 greedy & Exact Multi-Candidate Sequential Leviathan-Chen T>0!)
         uint32_t win_br = 0u;
         uint32_t acc = 0u;
         uint32_t b0_acc = 0u;
+        bool b0_done = false;
         int32_t bonus = 0;
+        bool alive[4] = {true, n_br > 1u, n_br > 2u, n_br > 3u};
+
         if (temp <= 0.0f) {
             const int32_t* targ = static_cast<const int32_t*>(s_out_tok_.cpu_ptr);
-            while (acc < eff_K && branches[0][1u + acc] == targ[acc]) {
-                emitted_out.push_back(branches[0][1u + acc]);
-                ++acc;
-            }
-            b0_acc = acc;
-            bonus = targ[acc];
-            emitted_out.push_back(bonus);
-            if (n_br > 1u && acc < K) {
-                for (uint32_t bi = 1; bi < n_br; ++bi) {
-                    bool pfx_ok = true;
-                    for (uint32_t j = 0; j < acc; ++j) if (branches[bi][1u + j] != branches[0][1u + j]) { pfx_ok = false; break; }
-                    if (pfx_ok && branches[bi][1u + acc] == bonus) {
-                        win_br = bi;
-                        uint32_t base = bi * BS;
-                        ++acc;
-                        while (acc < K && branches[bi][1u + acc] == targ[base + acc]) {
-                            emitted_out.push_back(branches[bi][1u + acc]);
-                            ++acc;
-                        }
-                        bonus = targ[base + acc];
-                        emitted_out.push_back(bonus);
-                        break;
+            bool stopped = false;
+            for (uint32_t i = 0; i < eff_K; ++i) {
+                uint32_t rep = win_br;
+                int32_t t_tok = targ[rep * BS + i];
+                if (!b0_done) {
+                    if (alive[0] && branches[0][1u + i] == t_tok) ++b0_acc;
+                    else b0_done = true;
+                }
+                bool any_match = false;
+                uint32_t next_win = 0u;
+                for (uint32_t bi = 0; bi < n_br; ++bi) {
+                    if (alive[bi] && branches[bi][1u + i] == t_tok) {
+                        if (!any_match) { next_win = bi; any_match = true; }
+                    } else {
+                        alive[bi] = false;
                     }
                 }
-            }
-        } else {
-            bool rejected = false;
-            for (uint32_t i = 0; i < eff_K; ++i) {
-                auto p_dist = build_filtered_dist(last_logits(i), Qwen38Config::VOCAB_SIZE, temp, top_k, top_p);
-                int32_t dtok = branches[0][1u + i];
-                float pv = dist_prob(p_dist, dtok);
-                float qv = dist_prob(q_dists[0][i], dtok);
-                float ratio = (qv > 0.0f) ? std::min(1.0f, pv / qv) : 0.0f;
-                if (rand_u01(rng) <= ratio) {
-                    emitted_out.push_back(dtok);
+                if (any_match) {
+                    emitted_out.push_back(t_tok);
+                    win_br = next_win;
                     ++acc;
                 } else {
-                    b0_acc = acc;
-                    bonus = sample_residual(p_dist, q_dists[0][i], rng);
+                    bonus = t_tok;
                     emitted_out.push_back(bonus);
-                    rejected = true;
-                    if (n_br > 1u) {
-                        for (uint32_t bi = 1; bi < n_br; ++bi) {
-                            bool pfx_ok = true;
-                            for (uint32_t j = 0; j < acc; ++j) if (branches[bi][1u + j] != branches[0][1u + j]) { pfx_ok = false; break; }
-                            if (pfx_ok && branches[bi][1u + acc] == bonus) {
-                                win_br = bi;
-                                uint32_t base = bi * BS;
-                                ++acc;
-                                bool rej2 = false;
-                                for (uint32_t m = acc; m < K; ++m) {
-                                    auto p2 = build_filtered_dist(last_logits(base + m), Qwen38Config::VOCAB_SIZE, temp, top_k, top_p);
-                                    int32_t dt2 = branches[bi][1u + m];
-                                    float pv2 = dist_prob(p2, dt2);
-                                    float qv2 = dist_prob(q_dists[bi][m], dt2);
-                                    float rat2 = (qv2 > 0.0f) ? std::min(1.0f, pv2 / qv2) : 0.0f;
-                                    if (rand_u01(rng) <= rat2) {
-                                        emitted_out.push_back(dt2);
-                                        ++acc;
-                                    } else {
-                                        bonus = sample_residual(p2, q_dists[bi][m], rng);
-                                        emitted_out.push_back(bonus);
-                                        rej2 = true;
-                                        break;
-                                    }
-                                }
-                                if (!rej2) {
-                                    auto p_last = build_filtered_dist(last_logits(base + K), Qwen38Config::VOCAB_SIZE, temp, top_k, top_p);
-                                    bonus = sample_dist(p_last, rng);
-                                    emitted_out.push_back(bonus);
-                                }
-                                break;
-                            }
-                        }
-                    }
+                    stopped = true;
                     break;
                 }
             }
-            if (!rejected) {
-                b0_acc = acc;
-                auto p_last = build_filtered_dist(last_logits(eff_K), Qwen38Config::VOCAB_SIZE, temp, top_k, top_p);
+            if (!stopped) {
+                bonus = targ[win_br * BS + eff_K];
+                emitted_out.push_back(bonus);
+            }
+        } else {
+            bool stopped = false;
+            for (uint32_t i = 0; i < eff_K; ++i) {
+                uint32_t rep = win_br;
+                auto p_dist = build_filtered_dist(last_logits(rep * BS + i), Qwen38Config::VOCAB_SIZE, temp, top_k, top_p);
+                int32_t dtok = branches[rep][1u + i];
+                float pv = dist_prob(p_dist, dtok);
+                float qv = dist_prob(q_dists[rep][i], dtok);
+                float ratio = (qv > 0.0f) ? std::min(1.0f, pv / qv) : 0.0f;
+                int32_t chosen_tok = -1;
+                if (rand_u01(rng) <= ratio) {
+                    chosen_tok = dtok;
+                } else {
+                    bonus = sample_residual(p_dist, q_dists[rep][i], rng);
+                    if (!b0_done) b0_done = true;
+                    // Check if ANY alive caterpillar branch matches exact residual bonus!
+                    bool hit_alt = false;
+                    uint32_t next_win = 0u;
+                    for (uint32_t bi = 0; bi < n_br; ++bi) {
+                        if (alive[bi] && branches[bi][1u + i] == bonus) {
+                            if (!hit_alt) { next_win = bi; hit_alt = true; }
+                        } else {
+                            alive[bi] = false;
+                        }
+                    }
+                    emitted_out.push_back(bonus);
+                    if (hit_alt) {
+                        win_br = next_win;
+                        ++acc;
+                        continue;
+                    } else {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if (!b0_done) {
+                    if (alive[0] && chosen_tok == branches[0][1u + i]) ++b0_acc;
+                    else b0_done = true;
+                }
+                emitted_out.push_back(chosen_tok);
+                uint32_t next_win = 0u; bool found = false;
+                for (uint32_t bi = 0; bi < n_br; ++bi) {
+                    if (alive[bi] && branches[bi][1u + i] == chosen_tok) {
+                        if (!found) { next_win = bi; found = true; }
+                    } else {
+                        alive[bi] = false;
+                    }
+                }
+                win_br = next_win;
+                ++acc;
+            }
+            if (!stopped) {
+                auto p_last = build_filtered_dist(last_logits(win_br * BS + eff_K), Qwen38Config::VOCAB_SIZE, temp, top_k, top_p);
                 bonus = sample_dist(p_last, rng);
                 emitted_out.push_back(bonus);
             }
         }
 
-        // Exact State Commit (copy <= 8 FA KV rows only if win_br > 0, zero-copy GDN swap if win_br==0 && full accept!)
+        // Exact State Commit via deferred GPU DMA blit (zero CPU memcpy!)
         uint32_t n_commit = acc + 1u;
         if (win_br > 0u) {
-            size_t copy_bytes = (size_t)n_commit * Qwen38Config::FA_HEAD_DIM * 2;
-            for (uint32_t v = 0; v < Qwen38Config::NUM_FA_LAYERS; ++v) {
-                uint16_t* kd = static_cast<uint16_t*>(fa_k_cache_[v].cpu_ptr) + (size_t)slot * fa_kv_stride_;
-                uint16_t* vd = static_cast<uint16_t*>(fa_v_cache_[v].cpu_ptr) + (size_t)slot * fa_kv_stride_;
-                const uint16_t* ks = static_cast<const uint16_t*>(s_tree_k_[v].cpu_ptr);
-                const uint16_t* vs = static_cast<const uint16_t*>(s_tree_v_[v].cpu_ptr);
-                for (uint32_t h = 0; h < Qwen38Config::FA_KV_HEADS; ++h) {
-                    size_t dst_off = ((size_t)h * max_ctx_ + start) * Qwen38Config::FA_HEAD_DIM;
-                    size_t src_off = ((size_t)(win_br - 1u) * Qwen38Config::FA_KV_HEADS + h) * 8u * Qwen38Config::FA_HEAD_DIM;
-                    std::memcpy(kd + dst_off, ks + src_off, copy_bytes);
-                    std::memcpy(vd + dst_off, vs + src_off, copy_bytes);
-                }
-            }
+            pending_tree_kv_src_[slot] = win_br - 1u;
+            pending_tree_kv_pos_[slot] = start;
+            pending_tree_kv_cnt_[slot] = n_commit;
             pending_gdn_commit_[slot] = n_commit;
             pending_gdn_row_off_[slot] = win_br * BS;
         } else if (n_commit == eff_B) {
@@ -798,6 +1606,8 @@ public:
             pending_gdn_row_off_[slot] = 0u;
         }
         slot_seq_len_[slot] = start + n_commit;
+        slot_tokens_[slot].push_back(anchor_tok);
+        for (uint32_t i = 0; i + 1u < n_commit; ++i) slot_tokens_[slot].push_back(emitted_out[i]);
         pending_df_row_off_[slot] = win_br * BS;
         pending_df_pos_[slot] = start;
         pending_df_cnt_[slot] = n_commit;
@@ -820,7 +1630,7 @@ public:
         return bonus;
     }
 
-    // Batched c2..c4 Lossless DFlash2 Block-8 Speculative Step (up to B=32 via direct MLX8 NAX!)
+    // Move 37 R4 Wave 2: Batched c2..c4 Lossless DFlash2 Block-8 + Multi-Stream c2/c3 Adaptive Tail Tree!
     void dflash2_batch_step_k7(
         const int32_t* slots, const int32_t* anchor_toks,
         const float* temps, const int32_t* top_ks, const float* top_ps,
@@ -831,7 +1641,6 @@ public:
         constexpr uint32_t K    = BS - 1u;
         constexpr uint32_t TOPK = Qwen38Config::DF_SEL_TOPK;
         constexpr uint32_t RANK = Qwen38Config::DF_SEL_RANK;
-        uint32_t B_tot = B_streams * BS;
 
         uint32_t starts[MAX_SLOTS];
         for (uint32_t s = 0; s < B_streams; ++s) starts[s] = slot_seq_len_[slots[s]];
@@ -844,46 +1653,54 @@ public:
         const uint16_t* pred_cb = static_cast<const uint16_t*>(weights_.dflash.sel_pred_cb.cpu_ptr);
         const uint16_t* succ_cb = static_cast<const uint16_t*>(weights_.dflash.sel_succ_cb.cpu_ptr);
 
+        auto score_slot_row = [&](uint32_t row, int32_t pv, std::pair<double, int32_t> out_sorted[TOPK]) {
+            float q_vec[RANK];
+            const uint16_t* p_row = pred_cb + (size_t)pv * RANK;
+            const uint16_t* g_row = g_all + (size_t)row * RANK;
+            for (uint32_t r = 0; r < RANK; ++r) q_vec[r] = bf16_to_f32(p_row[r]) * bf16_to_f32(g_row[r]);
+            for (uint32_t c = 0; c < TOPK; ++c) {
+                int32_t cid = tk_ids[row * TOPK + c];
+                const uint16_t* s_row = succ_cb + (size_t)cid * RANK;
+                float dv = 0.0f;
+                for (uint32_t r = 0; r < RANK; ++r) dv += q_vec[r] * bf16_to_f32(s_row[r]);
+                out_sorted[c] = {(double)tk_vals[row * TOPK + c] + (double)dv, cid};
+            }
+            std::sort(out_sorted, out_sorted + TOPK, [](const auto& a, const auto& b) { return a.first > b.first; });
+        };
+
         int32_t block_toks[MAX_VERIFY_B];
-        std::vector<std::vector<FilteredDist>> q_dists(B_streams, std::vector<FilteredDist>(K));
+        std::vector<std::vector<FilteredDist>> q_dists(MAX_SLOTS, std::vector<FilteredDist>(K));
+        struct StreamFork { double ev; uint32_t sk; int32_t tok; };
+        StreamFork best_fork[MAX_SLOTS];
 
         for (uint32_t s = 0; s < B_streams; ++s) {
             block_toks[s * BS] = anchor_toks[s];
             int32_t prev_tok = anchor_toks[s];
             float temp = temps[s];
+            double surv = 1.0;
+            best_fork[s] = {0.0, K, 0};
             for (uint32_t sk = 0; sk < K; ++sk) {
                 uint32_t row = s * K + sk;
-                float q_vec[RANK];
-                const uint16_t* p_row = pred_cb + (size_t)prev_tok * RANK;
-                const uint16_t* g_row = g_all + (size_t)row * RANK;
-                for (uint32_t r = 0; r < RANK; ++r) q_vec[r] = bf16_to_f32(p_row[r]) * bf16_to_f32(g_row[r]);
-
-                double scores[TOPK];
-                int32_t cids[TOPK];
-                uint32_t best_c = 0;
-                double best_sc = -1e30;
-                for (uint32_t c = 0; c < TOPK; ++c) {
-                    int32_t cid = tk_ids[row * TOPK + c];
-                    cids[c] = cid;
-                    const uint16_t* s_row = succ_cb + (size_t)cid * RANK;
-                    float dv = 0.0f;
-                    for (uint32_t r = 0; r < RANK; ++r) dv += q_vec[r] * bf16_to_f32(s_row[r]);
-                    double sc = (double)tk_vals[row * TOPK + c] + (double)dv;
-                    scores[c] = sc;
-                    if (sc > best_sc) { best_sc = sc; best_c = c; }
-                }
-
+                std::pair<double, int32_t> sc[TOPK];
+                score_slot_row(row, prev_tok, sc);
+                double best_sc = sc[0].first;
+                double pj = 0.5, raw_p = 0.5, ap0 = 0.0;
+                int32_t a0 = sc[1].second;
                 if (temp <= 0.0f) {
-                    int32_t chosen = cids[best_c];
-                    block_toks[s * BS + 1u + sk] = chosen;
-                    prev_tok = chosen;
+                    double sum_e = 0.0;
+                    for (uint32_t c = 0; c < TOPK; ++c) sum_e += std::exp(sc[c].first - best_sc);
+                    double inv_e = (sum_e > 0.0) ? (1.0 / sum_e) : 1.0;
+                    block_toks[s * BS + 1u + sk] = sc[0].second;
+                    raw_p = inv_e; pj = std::clamp(inv_e * (double)slot_cal_[slots[s]], 0.02, 0.99);
+                    a0 = sc[1].second; ap0 = std::exp(sc[1].first - best_sc) * inv_e;
+                    prev_tok = sc[0].second;
                 } else {
                     double inv_t = 1.0 / std::max((double)temp, 1e-4);
                     double sum_p = 0.0;
                     q_dists[s][sk].items.resize(TOPK);
                     for (uint32_t c = 0; c < TOPK; ++c) {
-                        double pr = std::exp((scores[c] - best_sc) * inv_t);
-                        q_dists[s][sk].items[c] = {cids[c], (float)pr};
+                        double pr = std::exp((sc[c].first - best_sc) * inv_t);
+                        q_dists[s][sk].items[c] = {sc[c].second, (float)pr};
                         sum_p += pr;
                     }
                     float inv_s = (float)(1.0 / sum_p);
@@ -894,12 +1711,82 @@ public:
                         acc_p += q_dists[s][sk].items[c].second;
                         if (u < acc_p) { pick = c; break; }
                     }
-                    block_toks[s * BS + 1u + sk] = cids[pick];
-                    prev_tok = cids[pick];
+                    int32_t ch = q_dists[s][sk].items[pick].first;
+                    block_toks[s * BS + 1u + sk] = ch;
+                    raw_p = (double)q_dists[s][sk].items[pick].second;
+                    double simpson = 0.0;
+                    for (const auto& kv : q_dists[s][sk].items) simpson += (double)kv.second * (double)kv.second;
+                    pj = std::clamp((0.45 + 0.55 * simpson) * (double)slot_cal_[slots[s]], 0.02, 0.99);
+                    for (uint32_t c = 0; c < TOPK; ++c) {
+                        if (q_dists[s][sk].items[c].first != ch) { a0 = q_dists[s][sk].items[c].first; ap0 = q_dists[s][sk].items[c].second; break; }
+                    }
+                    prev_tok = ch;
+                }
+                if (sk < K - 1u && ap0 > 1e-4) {
+                    double p_hit = surv * (1.0 - pj) * std::min(1.0, ap0 / std::max(1e-3, 1.0 - raw_p));
+                    double ev = p_hit * (1.0 + 0.35 * (double)(K - 1u - sk));
+                    if (ev > best_fork[s].ev) best_fork[s] = {ev, sk, a0};
+                }
+                surv *= pj;
+            }
+        }
+
+        int32_t alt_blk_of[MAX_SLOTS] = {-1, -1, -1, -1};
+        uint32_t alt_split_sk[MAX_SLOTS] = {K, K, K, K};
+        FilteredDist alt_split_q[MAX_SLOTS];
+        uint32_t total_blks = B_streams;
+        if (max_tree_br_ >= 2u && B_streams >= 2u && B_streams < 4u) {
+            uint32_t free_blks = 4u - B_streams;
+            uint32_t order[MAX_SLOTS] = {0, 1, 2, 3};
+            std::sort(order, order + B_streams, [&](uint32_t a, uint32_t b) { return best_fork[a].ev > best_fork[b].ev; });
+            double ev_min = (B_streams == 3u) ? 0.08 : 0.25;
+            for (uint32_t oi = 0; oi < B_streams && total_blks < 4u && free_blks > 0u; ++oi) {
+                uint32_t s = order[oi];
+                if (best_fork[s].ev < ev_min || best_fork[s].sk >= K - 1u) continue;
+                uint32_t ab = total_blks++;
+                --free_blks;
+                alt_blk_of[s] = (int32_t)ab;
+                uint32_t sp_sk = best_fork[s].sk;
+                alt_split_sk[s] = sp_sk;
+                float temp = temps[s];
+                uint64_t arng = rngs[s] ^ (0x517CC1B727220A95ull + ab);
+                block_toks[ab * BS] = anchor_toks[s];
+                for (uint32_t sk = 0; sk < sp_sk; ++sk) {
+                    block_toks[ab * BS + 1u + sk] = block_toks[s * BS + 1u + sk];
+                    if (temp > 0.0f) q_dists[ab][sk] = q_dists[s][sk];
+                }
+                int32_t sp_tok = best_fork[s].tok;
+                block_toks[ab * BS + 1u + sp_sk] = sp_tok;
+                int32_t pv = sp_tok;
+                for (uint32_t sk = sp_sk + 1u; sk < K; ++sk) {
+                    std::pair<double, int32_t> sc[TOPK];
+                    score_slot_row(s * K + sk, pv, sc);
+                    if (temp <= 0.0f) {
+                        block_toks[ab * BS + 1u + sk] = sc[0].second;
+                        pv = sc[0].second;
+                    } else {
+                        double inv_t = 1.0 / std::max((double)temp, 1e-4);
+                        double best_sc = sc[0].first, sum_p = 0.0;
+                        q_dists[ab][sk].items.resize(TOPK);
+                        for (uint32_t c = 0; c < TOPK; ++c) {
+                            double pr = std::exp((sc[c].first - best_sc) * inv_t);
+                            q_dists[ab][sk].items[c] = {sc[c].second, (float)pr};
+                            sum_p += pr;
+                        }
+                        float inv_s = (float)(1.0 / sum_p);
+                        for (auto& kv : q_dists[ab][sk].items) kv.second *= inv_s;
+                        float u = rand_u01(arng), acc_p = 0.0f;
+                        uint32_t pick = TOPK - 1u;
+                        for (uint32_t c = 0; c < TOPK; ++c) { acc_p += q_dists[ab][sk].items[c].second; if (u < acc_p) { pick = c; break; } }
+                        block_toks[ab * BS + 1u + sk] = q_dists[ab][sk].items[pick].first;
+                        pv = block_toks[ab * BS + 1u + sk];
+                    }
                 }
             }
         }
 
+        uint32_t B_tot = total_blks * BS;
+        bool use_tree = (total_blks > B_streams);
         std::memcpy(s_tok_ids_.cpu_ptr, block_toks, B_tot * sizeof(int32_t));
         int32_t* sl = static_cast<int32_t*>(s_slot_ids_.cpu_ptr);
         uint32_t* ps = static_cast<uint32_t*>(s_pos_ids_.cpu_ptr);
@@ -908,11 +1795,18 @@ public:
                 sl[s * BS + k] = slots[s];
                 ps[s * BS + k] = starts[s] + k;
             }
+            if (alt_blk_of[s] >= 0) {
+                uint32_t ab = (uint32_t)alt_blk_of[s];
+                for (uint32_t k = 0; k < BS; ++k) {
+                    sl[ab * BS + k] = slots[s];
+                    ps[ab * BS + k] = starts[s] + k;
+                }
+            }
         }
 
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
-        encode_target(B_tot, BS, 0, 0, true, true, true);
+        encode_target(B_tot, BS, 0, 0, true, true, true, use_tree, B_streams);
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
 
@@ -922,32 +1816,65 @@ public:
             uint32_t base = s * BS;
             int32_t* out_s = emitted_flat + base;
             uint32_t acc = 0;
+            uint32_t win_blk = s;
+            bool won_alt = false;
+            int32_t ab = alt_blk_of[s];
+
             if (temps[s] <= 0.0f) {
                 while (acc < K && block_toks[base + 1u + acc] == targ[base + acc]) {
                     out_s[acc] = block_toks[base + 1u + acc];
                     ++acc;
                 }
-                out_s[acc] = targ[base + acc];
-            } else {
-                bool rejected = false;
-                for (uint32_t i = 0; i < K; ++i) {
-                    auto p_dist = build_filtered_dist(last_logits(base + i), Qwen38Config::VOCAB_SIZE, temps[s], top_ks[s], top_ps[s]);
-                    int32_t dtok = block_toks[base + 1u + i];
-                    float pv = dist_prob(p_dist, dtok);
-                    float qv = dist_prob(q_dists[s][i], dtok);
-                    float ratio = (qv > 0.0f) ? std::min(1.0f, pv / qv) : 0.0f;
-                    if (rand_u01(rngs[s]) <= ratio) out_s[acc++] = dtok;
-                    else { out_s[acc] = sample_residual(p_dist, q_dists[s][i], rngs[s]); rejected = true; break; }
+                int32_t bonus = targ[base + acc];
+                out_s[acc] = bonus;
+                if (ab >= 0 && acc == alt_split_sk[s] && block_toks[(uint32_t)ab * BS + 1u + acc] == bonus) {
+                    won_alt = true;
+                    win_blk = (uint32_t)ab;
+                    uint32_t abase = win_blk * BS;
+                    ++acc;
+                    while (acc < K && block_toks[abase + 1u + acc] == targ[abase + acc]) {
+                        out_s[acc] = block_toks[abase + 1u + acc];
+                        ++acc;
+                    }
+                    out_s[acc] = targ[abase + acc];
                 }
-                if (!rejected) {
-                    auto p_last = build_filtered_dist(last_logits(base + K), Qwen38Config::VOCAB_SIZE, temps[s], top_ks[s], top_ps[s]);
+            } else {
+                bool stopped = false;
+                for (uint32_t i = 0; i < K; ++i) {
+                    uint32_t cur_base = win_blk * BS;
+                    auto p_rem = build_filtered_dist(last_logits(cur_base + i), Qwen38Config::VOCAB_SIZE, temps[s], top_ks[s], top_ps[s]);
+                    int32_t d0 = block_toks[cur_base + 1u + i];
+                    float pv0 = dist_prob(p_rem, d0), qv0 = dist_prob(q_dists[win_blk][i], d0);
+                    if (rand_u01(rngs[s]) <= ((qv0 > 0.0f) ? std::min(1.0f, pv0 / qv0) : 0.0f)) {
+                        out_s[acc++] = d0;
+                    } else {
+                        int32_t bon = sample_residual(p_rem, q_dists[win_blk][i], rngs[s]);
+                        out_s[acc] = bon;
+                        if (!won_alt && ab >= 0 && i == alt_split_sk[s] && block_toks[(uint32_t)ab * BS + 1u + i] == bon) {
+                            ++acc;
+                            won_alt = true;
+                            win_blk = (uint32_t)ab;
+                            continue;
+                        }
+                        stopped = true;
+                        break;
+                    }
+                }
+                if (!stopped) {
+                    auto p_last = build_filtered_dist(last_logits(win_blk * BS + K), Qwen38Config::VOCAB_SIZE, temps[s], top_ks[s], top_ps[s]);
                     out_s[acc] = sample_dist(p_last, rngs[s]);
                 }
             }
 
             uint32_t n_commit = acc + 1u;
             emitted_counts[s] = (int32_t)n_commit;
-            if (n_commit == BS) {
+            if (won_alt) {
+                pending_tree_kv_src_[slot] = win_blk - B_streams;
+                pending_tree_kv_pos_[slot] = starts[s];
+                pending_tree_kv_cnt_[slot] = n_commit;
+                pending_gdn_commit_[slot] = n_commit;
+                pending_gdn_row_off_[slot] = win_blk * BS;
+            } else if (n_commit == BS) {
                 gdn_cur_buf_[slot] ^= 1;
                 pending_gdn_commit_[slot] = 0;
             } else {
@@ -955,7 +1882,9 @@ public:
                 pending_gdn_row_off_[slot] = base;
             }
             slot_seq_len_[slot] = starts[s] + n_commit;
-            pending_df_row_off_[slot] = base;
+            slot_tokens_[slot].push_back(anchor_toks[s]);
+            for (uint32_t i = 0; i + 1u < n_commit; ++i) slot_tokens_[slot].push_back(out_s[i]);
+            pending_df_row_off_[slot] = win_blk * BS;
             pending_df_pos_[slot] = starts[s];
             pending_df_cnt_[slot] = n_commit;
             slot_df_len_[slot] = starts[s] + n_commit;
@@ -1123,6 +2052,107 @@ public:
         printf("B=32 gate_proj: m32_n64=%.3f ms vs m32_n128=%.3f ms\n", b32_64, b32_128);
         printf("PREFILL B=2048: gdn_in=%.2f(x48=%.0f) mlp_g_deq=%.2f(x128=%.0f) mlp_g_direct=%.2f(x128=%.0f) mlp_d=%.2f(x64=%.0f)\n",
                p_in, p_in*48, p_mg, p_mg*128, p_mg_dir, p_mg_dir*128, p_md, p_md*64);
+
+        // Prompt #4 Wave 1 Shootout: WY NAX GDN + Zero-smA BF16 vs 230-TOPS INT8 MLX8 Prefill NAX + Parity!
+        printf("=== PROMPT 4 WAVE 1 PREFILL SHOOTOUT (PB=%u) ===\n", PB);
+        {
+            auto bf2f = [](uint16_t u) { uint32_t x = (uint32_t)u << 16; float f; std::memcpy(&f, &x, 4); return f; };
+            // 1. WY NAX GDN vs 4dv GDN parity & timing (on PB=2048, after computing exact gb!)
+            run_gpu([&]() {
+                uint64_t gpa = mm_push_constants(ctx_, &gp, sizeof(gp));
+                mm_enc_set_pipeline(ctx_, p_gdn_gb_);
+                mm_argtable_set_addr(at_,0,s_proj_.gpu_addr); mm_argtable_set_addr(at_,1,L0.gdn.A_log.gpu_addr);
+                mm_argtable_set_addr(at_,2,L0.gdn.dt_bias.gpu_addr); mm_argtable_set_addr(at_,3,s_gdn_gb_.gpu_addr);
+                mm_argtable_set_addr(at_,4,gpa); mm_enc_set_argtable(ctx_,at_); mm_enc_dispatch_tg(ctx_,PB,1,1,64,1,1);
+            });
+            std::memset(gdn_ssm_[0].cpu_ptr, 0, (size_t)gdn_ssm_stride_ * 4);
+            double t_rec_4dv = run_gpu([&]() {
+                uint64_t gpa = mm_push_constants(ctx_, &gp, sizeof(gp));
+                mm_enc_set_pipeline(ctx_, p_gdn_rec_4dv_);
+                mm_argtable_set_addr(at_,0,s_gdn_q_.gpu_addr); mm_argtable_set_addr(at_,1,s_gdn_k_.gpu_addr);
+                mm_argtable_set_addr(at_,2,s_gdn_v_.gpu_addr); mm_argtable_set_addr(at_,3,s_gdn_gb_.gpu_addr);
+                mm_argtable_set_addr(at_,4,gdn_ssm_[0].gpu_addr); mm_argtable_set_addr(at_,5,gdn_ssm_[0].gpu_addr);
+                mm_argtable_set_addr(at_,6,s_slot_ids_.gpu_addr); mm_argtable_set_addr(at_,7,s_gdn_y_.gpu_addr);
+                mm_argtable_set_addr(at_,8,gpa); mm_enc_set_argtable(ctx_,at_); mm_enc_dispatch_tg(ctx_,48u,8u,1,128,1,1);
+            });
+            std::vector<uint16_t> y_ref(PB * 6144u);
+            std::memcpy(y_ref.data(), s_gdn_y_.cpu_ptr, y_ref.size() * 2);
+            std::memset(gdn_ssm_[0].cpu_ptr, 0, (size_t)gdn_ssm_stride_ * 4);
+            double t_rec_wy = run_gpu([&]() {
+                enc_gdn_wy_prefill(0u, 0u, PB, s_gdn_q_.gpu_addr, s_gdn_k_.gpu_addr, s_gdn_v_.gpu_addr, L0.gdn);
+            });
+            float wy_md = 0.0f;
+            const uint16_t* y_got = static_cast<const uint16_t*>(s_gdn_y_.cpu_ptr);
+            for (size_t i = 0; i < y_ref.size(); ++i) wy_md = std::max(wy_md, std::fabs(bf2f(y_ref[i]) - bf2f(y_got[i])));
+            printf("  GDN rec PB=2048: 4dv=%.3f ms (x48=%.1fms) vs WY_NAX=%.3f ms (x48=%.1fms) | max_abs_diff=%.6f\n",
+                   t_rec_4dv, t_rec_4dv * 48.0, t_rec_wy, t_rec_wy * 48.0, wy_md);
+
+            // 2. MLX8 Prefill GEMMs shootout on gate_proj [17408, 5120] & down_proj [5120, 17408]
+            auto race_pf = [&](const char* nm, const Mlx8Linear& W, uint64_t xaddr, uint64_t yaddr) {
+                auto run_avg = [&](auto fn) { fn(); double s = 0; for (int it = 0; it < 3; ++it) s += run_gpu(fn); return s / 3.0; };
+                double t_deq = run_avg([&]() {
+                    DequantMlx8Params dp{W.N, W.K}; uint32_t tg = W.N * (W.K >> 6);
+                    mm_enc_set_pipeline(ctx_, p_deq_mlx8_);
+                    mm_argtable_set_addr(at_,0,W.w.gpu_addr); mm_argtable_set_addr(at_,1,W.s.gpu_addr);
+                    mm_argtable_set_addr(at_,2,W.b.gpu_addr); mm_argtable_set_addr(at_,3,s_w_deq_.gpu_addr);
+                    mm_argtable_set_addr(at_,4,mm_push_constants(ctx_,&dp,sizeof(dp)));
+                    mm_enc_set_argtable(ctx_,at_); mm_enc_dispatch_tg(ctx_,(tg+63u)>>6,1,1,256,1,1);
+                    mm_enc_barrier(ctx_);
+                    enc_bf16_linear(xaddr, s_w_deq_.gpu_addr, 0, yaddr, PB, W.N, W.K, 1u);
+                });
+                std::vector<uint16_t> ref_c((size_t)PB * W.N);
+                std::memcpy(ref_c.data(), (yaddr == s_mlp_g_.gpu_addr) ? s_mlp_g_.cpu_ptr : s_hidden_.cpu_ptr, ref_c.size() * 2);
+                auto get_diff = [&]() {
+                    const uint16_t* got = static_cast<const uint16_t*>((yaddr == s_mlp_g_.gpu_addr) ? s_mlp_g_.cpu_ptr : s_hidden_.cpu_ptr);
+                    float md = 0.0f; double mse = 0.0;
+                    for (size_t i = 0; i < ref_c.size(); i += 17) {
+                        float d = std::fabs(bf2f(ref_c[i]) - bf2f(got[i]));
+                        md = std::max(md, d); mse += (double)d * d;
+                    }
+                    return std::pair<float,float>{md, (float)std::sqrt(mse / (ref_c.size() / 17.0))};
+                };
+                double t_64db = run_avg([&]() {
+                    Mlx8Params mp{PB, W.N, W.K, 1u};
+                    mm_enc_set_pipeline(ctx_, p_mlx8_64x64_db_);
+                    mm_argtable_set_addr(at_,0,xaddr); mm_argtable_set_addr(at_,1,W.w.gpu_addr);
+                    mm_argtable_set_addr(at_,2,W.s.gpu_addr); mm_argtable_set_addr(at_,3,W.b.gpu_addr);
+                    mm_argtable_set_addr(at_,4,yaddr); mm_argtable_set_addr(at_,5,yaddr);
+                    mm_argtable_set_addr(at_,6,mm_push_constants(ctx_,&mp,sizeof(mp)));
+                    mm_enc_set_argtable(ctx_,at_); mm_enc_dispatch_tg(ctx_,(W.N+63u)>>6,(PB+63u)>>6,1,128,1,1);
+                });
+                auto d_64db = get_diff();
+                double t_128sb = run_avg([&]() {
+                    Mlx8Params mp{PB, W.N, W.K, 1u};
+                    mm_enc_set_pipeline(ctx_, p_mlx8_128x64_sb_);
+                    mm_argtable_set_addr(at_,0,xaddr); mm_argtable_set_addr(at_,1,W.w.gpu_addr);
+                    mm_argtable_set_addr(at_,2,W.s.gpu_addr); mm_argtable_set_addr(at_,3,W.b.gpu_addr);
+                    mm_argtable_set_addr(at_,4,yaddr); mm_argtable_set_addr(at_,5,yaddr);
+                    mm_argtable_set_addr(at_,6,mm_push_constants(ctx_,&mp,sizeof(mp)));
+                    mm_enc_set_argtable(ctx_,at_); mm_enc_dispatch_tg(ctx_,(W.N+63u)>>6,(PB+127u)>>7,1,128,1,1);
+                });
+                auto d_128sb = get_diff();
+                double t_i8_64 = run_avg([&]() {
+                    enc_quant_int8(xaddr, PB, W.K);
+                    mm_enc_barrier(ctx_);
+                    enc_mlx8_int8_linear_prequant(W, 0, yaddr, PB, 1u, false);
+                });
+                auto d_i8_64 = get_diff();
+                double t_i8_128 = run_avg([&]() {
+                    enc_quant_int8(xaddr, PB, W.K);
+                    mm_enc_barrier(ctx_);
+                    enc_mlx8_int8_linear_prequant(W, 0, yaddr, PB, 1u, true);
+                });
+                auto d_i8_128 = get_diff();
+                double gflops = 2.0 * (double)PB * (double)W.N * (double)W.K / 1e9;
+                printf("  %-10s PB=2048: deq=%.2fms(%.0fT) | 64db=%.2fms(%.0fT,md=%.4f) | 128sb=%.2fms(%.0fT,md=%.4f) | i8_64=%.2fms(%.0fT,md=%.4f,rms=%.5f) | i8_128=%.2fms(%.0fT,md=%.4f)\n",
+                       nm, t_deq, gflops/t_deq, t_64db, gflops/t_64db, d_64db.first,
+                       t_128sb, gflops/t_128sb, d_128sb.first,
+                       t_i8_64, gflops/t_i8_64, d_i8_64.first, d_i8_64.second,
+                       t_i8_128, gflops/t_i8_128, d_i8_128.first);
+            };
+            race_pf("gate_proj", L0.gate_proj, s_norm_.gpu_addr, s_mlp_g_.gpu_addr);
+            race_pf("down_proj", L0.down_proj, s_mlp_g_.gpu_addr, s_hidden_.gpu_addr);
+        }
 
         // Move 37 R3 MLX8 Kernel Shootout: gemv vs old_nax64 vs bn32_bk128 vs bn16_bk128 vs bn32_sk(2,4)!
         printf("=== MOVE 37 R3 MLX8 KERNEL SHOOTOUT (M=8, 16, 32) ===\n");
@@ -1397,6 +2427,7 @@ private:
             s_df_cproj_        = s_arena_->alloc((size_t)DF_MAX_B * Qwen38Config::DF_CONV_PROJ * 2);
             s_df_cout_         = s_arena_->alloc((size_t)DF_MAX_B * H * 2);
             s_df_branch_       = s_arena_->alloc((size_t)DF_MAX_B * H * 2);
+            s_df_qkv_          = s_arena_->alloc((size_t)DF_MAX_B * (Qwen38Config::DF_Q_DIM + 2u * Qwen38Config::DF_KV_DIM) * 2);
             s_df_q_            = s_arena_->alloc((size_t)DF_MAX_B * Qwen38Config::DF_Q_DIM * 2);
             s_df_q_rot_        = s_arena_->alloc((size_t)DF_MAX_B * Qwen38Config::DF_Q_DIM * 2);
             s_df_k_            = s_arena_->alloc((size_t)DF_MAX_B * Qwen38Config::DF_KV_DIM * 2);
@@ -1418,27 +2449,583 @@ private:
             s_df_topk_pi_      = s_arena_->alloc((size_t)DF_MAX_K * chunks * 16u * sizeof(int32_t));
             s_df_sel_h_        = s_arena_->alloc((size_t)DF_MAX_K * Qwen38Config::DF_SEL_RANK * 2);
         }
+
+        // SoloSpec tiny runtime scratch (~3.8 MiB total)
+        for (uint32_t v = 0; v < Qwen38Config::NUM_FA_LAYERS; ++v) {
+            s_solo_k_[v] = s_arena_->alloc((size_t)Qwen38Config::FA_KV_HEADS * 32u * Qwen38Config::FA_HEAD_DIM * 2);
+            s_solo_v_[v] = s_arena_->alloc((size_t)Qwen38Config::FA_KV_HEADS * 32u * Qwen38Config::FA_HEAD_DIM * 2);
+        }
+        s_solo_lora_tmp_  = s_arena_->alloc((size_t)32u * Qwen38Config::SOLO_LORA_RANK * 2);
+        s_solo_topk_pv_   = s_arena_->alloc((size_t)31u * chunks * 20u * sizeof(float));
+        s_solo_topk_pi_   = s_arena_->alloc((size_t)31u * chunks * 20u * sizeof(int32_t));
+        s_solo_topk_pmax_ = s_arena_->alloc((size_t)31u * chunks * sizeof(float));
+        s_solo_topk_psum_ = s_arena_->alloc((size_t)31u * chunks * sizeof(float));
+        s_solo_ids_       = s_arena_->alloc((size_t)31u * 20u * sizeof(int32_t));
+        s_solo_lp_        = s_arena_->alloc((size_t)31u * 20u * sizeof(float));
+        s_solo_none0_     = s_arena_->alloc((size_t)31u * sizeof(float));
+        s_lt_norm_        = s_arena_->alloc((size_t)31u * H * 2);
+        s_lt_raw_         = s_arena_->alloc((size_t)31u * 512u * sizeof(float));
+        s_lt_hp_          = s_arena_->alloc((size_t)31u * 512u * sizeof(float));
+        s_lt_mhm_         = s_arena_->alloc((size_t)31u * 544u * sizeof(float));
+        s_lt_scores_      = s_arena_->alloc((size_t)31u * 21u * 20u * sizeof(float));
     }
 
-    void alloc_prefix_pool() {
-        for (uint32_t pi = 0; pi < MAX_PREFIX_SLOTS; ++pi) {
-            auto& ps = prefix_pool_[pi];
-            ps.len = 0; ps.df_len = 0; ps.lru_seq = 0; ps.tokens.clear();
-            for (uint32_t v = 0; v < Qwen38Config::NUM_FA_LAYERS; ++v) {
-                ps.fa_k[v] = p_arena_->alloc((size_t)fa_kv_stride_ * 2);
-                ps.fa_v[v] = p_arena_->alloc((size_t)fa_kv_stride_ * 2);
+    void init_solospec_gpu() {
+        auto t0 = std::chrono::steady_clock::now();
+        constexpr uint32_t H = Qwen38Config::H;
+        constexpr uint32_t V = Qwen38Config::VOCAB_SIZE;
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+
+        // 1. GPU MLX8 -> Q4_0 draft-only weight quantization (~45ms for all 64L!)
+        if (weights_.solo.q4_draft) {
+            auto q4_mat = [&](const Mlx8Linear& src, const Q4Linear& dst) {
+                uint32_t tg32 = src.N * (src.K >> 5);
+                QuantQ4Params qp{src.N, src.K, tg32};
+                mm_enc_set_pipeline(ctx_, p_quant_q4_);
+                mm_argtable_set_addr(at_, 0, src.w.gpu_addr);
+                mm_argtable_set_addr(at_, 1, src.s.gpu_addr);
+                mm_argtable_set_addr(at_, 2, src.b.gpu_addr);
+                mm_argtable_set_addr(at_, 3, dst.w.gpu_addr);
+                mm_argtable_set_addr(at_, 4, dst.s.gpu_addr);
+                mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &qp, sizeof(qp)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_threads(ctx_, tg32, 1, 1, 256, 1, 1);
+            };
+            for (uint32_t l = 0; l < Qwen38Config::NUM_LAYERS; ++l) {
+                const auto& L = weights_.layers[l];
+                const auto& Q = weights_.solo.q4_layers[l];
+                if (!L.is_full) {
+                    q4_mat(L.gdn.in_proj_all, Q.in_proj_all);
+                    q4_mat(L.gdn.out_proj, Q.out_proj);
+                } else {
+                    q4_mat(L.fa.qkv_proj, Q.qkv_proj);
+                    q4_mat(L.fa.o_proj, Q.o_proj);
+                }
+                q4_mat(L.gate_proj, Q.gate_proj);
+                q4_mat(L.up_proj, Q.up_proj);
+                q4_mat(L.down_proj, Q.down_proj);
             }
-            for (uint32_t v = 0; v < Qwen38Config::NUM_GDN_LAYERS; ++v) {
-                ps.gdn_conv[v] = p_arena_->alloc((size_t)gdn_conv_stride_ * 2);
-                ps.gdn_ssm[v]  = p_arena_->alloc((size_t)gdn_ssm_stride_ * 4);
+            if (!weights_.dflash.loaded) {
+                q4_mat(weights_.lm_head, weights_.solo.lm_head_q4);
             }
-            if (weights_.dflash.loaded) {
-                for (uint32_t l = 0; l < Qwen38Config::DF_LAYERS; ++l) {
-                    ps.df_k[l] = p_arena_->alloc((size_t)df_kv_stride_ * 2);
-                    ps.df_v[l] = p_arena_->alloc((size_t)df_kv_stride_ * 2);
+            mm_enc_barrier(ctx_);
+        }
+
+        // 2. GPU LiteTree Vocab Projection (_project_vocab: 248320 rows in 2048-row chunks -> ~15ms!)
+        const auto& S = weights_.solo;
+        for (uint32_t row0 = 0; row0 < V; row0 += 2048u) {
+            uint32_t m = std::min(2048u, V - row0);
+            SoloVocabParams vp{m, H, 512u, row0};
+            uint64_t vpa = mm_push_constants(ctx_, &vp, sizeof(vp));
+            mm_enc_set_pipeline(ctx_, p_solo_rms1e5_);
+            mm_argtable_set_addr(at_, 0, weights_.embed_tokens.gpu_addr);
+            mm_argtable_set_addr(at_, 1, s_norm_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, vpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, m, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            enc_bf16_linear(s_norm_.gpu_addr, S.lt_Wv.gpu_addr, 0, s_mlp_g_.gpu_addr, m, 512u, H, 0u);
+            enc_bf16_linear(s_norm_.gpu_addr, S.lt_Wu.gpu_addr, 0, s_mlp_u_.gpu_addr, m, 512u, H, 0u);
+            mm_enc_barrier(ctx_);
+
+            mm_enc_set_pipeline(ctx_, p_solo_vocab_post_);
+            mm_argtable_set_addr(at_, 0, s_norm_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, S.lt_w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_mlp_g_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, s_mlp_u_.gpu_addr);
+            mm_argtable_set_addr(at_, 4, S.lt_unary.gpu_addr);
+            mm_argtable_set_addr(at_, 5, S.lt_child.gpu_addr);
+            mm_argtable_set_addr(at_, 6, S.lt_parent.gpu_addr);
+            mm_argtable_set_addr(at_, 7, vpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, m, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        fprintf(stderr, "[solospec] GPU init (Q4 draft=%d + LiteTree vocab tables) in %.1f ms\n",
+                (int)weights_.solo.q4_draft, ms);
+    }
+
+    void enc_rms_norm_i8g32(uint64_t x, uint64_t w, uint32_t B, uint32_t D) {
+        uint64_t base = s_w_deq2_.gpu_addr;
+        uint64_t xq_addr = base, xs_addr = base + 1048576ull;
+        RmsNormParams rp{B, D, Qwen38Config::RMS_EPS};
+        mm_enc_set_pipeline(ctx_, p_rms_norm_i8g32_);
+        mm_argtable_set_addr(at_, 0, x);
+        mm_argtable_set_addr(at_, 1, w);
+        mm_argtable_set_addr(at_, 2, xq_addr);
+        mm_argtable_set_addr(at_, 3, xs_addr);
+        mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &rp, sizeof(rp)));
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, B, 1, 1, 256, 1, 1);
+    }
+
+    void enc_quant_int8_g32(uint64_t x, uint32_t M, uint32_t K) {
+        uint32_t kg = K >> 5;
+        uint64_t base = s_w_deq2_.gpu_addr;
+        uint64_t xq_addr = base;
+        uint64_t xs_addr = base + 1048576ull; // > 32 * 17408 = 557 KB
+        QuantInt8Params qp{M, K, kg, 32u};
+        mm_enc_set_pipeline(ctx_, p_quant_i8_g32_);
+        mm_argtable_set_addr(at_, 0, x);
+        mm_argtable_set_addr(at_, 1, xq_addr);
+        mm_argtable_set_addr(at_, 2, xs_addr);
+        mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &qp, sizeof(qp)));
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, (kg + 31u) >> 5, 32u, 1, 128, 1, 1);
+    }
+
+    void enc_q4_int8_linear_prequant(const Q4Linear& w, uint64_t aux, uint64_t y, uint32_t B, uint32_t flags, bool use_sk) {
+        uint64_t base = s_w_deq2_.gpu_addr;
+        uint64_t xq_addr = base;
+        uint64_t xs_addr = base + 1048576ull;
+        if (use_sk && w.N <= Qwen38Config::INTER) {
+            uint32_t SK = (w.N <= 6144u) ? 4u : 2u;
+            SplitKParams sp{B, w.N, w.K, flags, SK};
+            uint64_t spa = mm_push_constants(ctx_, &sp, sizeof(sp));
+            mm_enc_set_pipeline(ctx_, p_q4_i8_bk64_db_sk_m32_);
+            mm_argtable_set_addr(at_, 0, xq_addr);
+            mm_argtable_set_addr(at_, 1, xs_addr);
+            mm_argtable_set_addr(at_, 2, w.w.gpu_addr);
+            mm_argtable_set_addr(at_, 3, w.s.gpu_addr);
+            mm_argtable_set_addr(at_, 4, s_splitk_.gpu_addr);
+            mm_argtable_set_addr(at_, 5, spa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, (w.N + 63u) >> 6, 1u, SK, 64, 1, 1);
+            mm_enc_barrier(ctx_);
+            mm_enc_set_pipeline(ctx_, p_splitk_red_);
+            mm_argtable_set_addr(at_, 0, s_splitk_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, aux ? aux : y);
+            mm_argtable_set_addr(at_, 2, y);
+            mm_argtable_set_addr(at_, 3, spa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_threads(ctx_, (B * w.N) >> 2, 1, 1, 256, 1, 1);
+        } else {
+            Q8GemvParams qp{B, w.N, w.K, flags};
+            mm_enc_set_pipeline(ctx_, p_q4_i8_bk64_db_m32_);
+            mm_argtable_set_addr(at_, 0, xq_addr);
+            mm_argtable_set_addr(at_, 1, xs_addr);
+            mm_argtable_set_addr(at_, 2, w.w.gpu_addr);
+            mm_argtable_set_addr(at_, 3, w.s.gpu_addr);
+            mm_argtable_set_addr(at_, 4, aux ? aux : y);
+            mm_argtable_set_addr(at_, 5, y);
+            mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &qp, sizeof(qp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, (w.N + 63u) >> 6, 1u, 1, 64, 1, 1);
+        }
+    }
+
+    void enc_q4_int8_linear(uint64_t x, const Q4Linear& w, uint64_t aux, uint64_t y, uint32_t B, uint32_t flags) {
+        enc_quant_int8_g32(x, B, w.K);
+        mm_enc_barrier(ctx_);
+        enc_q4_int8_linear_prequant(w, aux, y, B, flags, true);
+    }
+
+    void enc_q4_int8_gu_silu(uint64_t x, const Q4Linear& wg, const Q4Linear& wu, uint64_t y, uint32_t B, bool prequant = false) {
+        if (!prequant) {
+            enc_quant_int8_g32(x, B, wg.K);
+            mm_enc_barrier(ctx_);
+        }
+        uint64_t base = s_w_deq2_.gpu_addr;
+        uint64_t xq_addr = base, xs_addr = base + 1048576ull;
+        const uint32_t SK = 2u;
+        SplitKParams sp{B, wg.N, wg.K, 1u, SK};
+        uint64_t spa = mm_push_constants(ctx_, &sp, sizeof(sp));
+        mm_enc_set_pipeline(ctx_, p_q4_i8_bk64_db_sk_m32_);
+        mm_argtable_set_addr(at_, 0, xq_addr); mm_argtable_set_addr(at_, 1, xs_addr);
+        mm_argtable_set_addr(at_, 2, wg.w.gpu_addr); mm_argtable_set_addr(at_, 3, wg.s.gpu_addr);
+        mm_argtable_set_addr(at_, 4, s_splitk_.gpu_addr); mm_argtable_set_addr(at_, 5, spa);
+        mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, (wg.N + 63u) >> 6, 1u, SK, 64, 1, 1);
+        mm_argtable_set_addr(at_, 2, wu.w.gpu_addr); mm_argtable_set_addr(at_, 3, wu.s.gpu_addr);
+        mm_argtable_set_addr(at_, 4, s_splitk2_.gpu_addr);
+        mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, (wu.N + 63u) >> 6, 1u, SK, 64, 1, 1);
+        mm_enc_barrier(ctx_);
+        mm_enc_set_pipeline(ctx_, p_splitk_gu_silu_);
+        mm_argtable_set_addr(at_, 0, s_splitk_.gpu_addr); mm_argtable_set_addr(at_, 1, s_splitk2_.gpu_addr);
+        mm_argtable_set_addr(at_, 2, y); mm_argtable_set_addr(at_, 3, spa);
+        mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_threads(ctx_, (B * wg.N) >> 2, 1, 1, 256, 1, 1);
+    }
+
+    void enc_solo_lora_add(int l, uint64_t x, uint64_t h_inout, uint32_t B, uint32_t K_in) {
+        constexpr uint32_t R = Qwen38Config::SOLO_LORA_RANK;
+        constexpr uint32_t H = Qwen38Config::H;
+        const uint32_t SK = 16u; // 4 * 16 = 64 TGs (vs 2 TGs before!)
+        SplitKParams sp{B, R, K_in, 1u, SK};
+        uint64_t spa = mm_push_constants(ctx_, &sp, sizeof(sp));
+        mm_enc_set_pipeline(ctx_, p_lora_a_sk_);
+        mm_argtable_set_addr(at_, 0, x);
+        mm_argtable_set_addr(at_, 1, weights_.solo.lora_A[l].gpu_addr);
+        mm_argtable_set_addr(at_, 2, s_splitk2_.gpu_addr);
+        mm_argtable_set_addr(at_, 3, spa);
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, R >> 5, 1u, SK, 128, 1, 1);
+        mm_enc_barrier(ctx_);
+        mm_enc_set_pipeline(ctx_, p_splitk_red_);
+        mm_argtable_set_addr(at_, 0, s_splitk2_.gpu_addr);
+        mm_argtable_set_addr(at_, 1, s_solo_lora_tmp_.gpu_addr);
+        mm_argtable_set_addr(at_, 2, s_solo_lora_tmp_.gpu_addr);
+        mm_argtable_set_addr(at_, 3, spa);
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_threads(ctx_, (B * R) >> 2, 1, 1, 256, 1, 1);
+        mm_enc_barrier(ctx_);
+        Mlx8Params lb{B, H, R, 3u};
+        mm_enc_set_pipeline(ctx_, p_bf16_m32_solo_);
+        mm_argtable_set_addr(at_, 0, s_solo_lora_tmp_.gpu_addr);
+        mm_argtable_set_addr(at_, 1, weights_.solo.lora_B[l].gpu_addr);
+        mm_argtable_set_addr(at_, 2, h_inout);
+        mm_argtable_set_addr(at_, 3, h_inout);
+        mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &lb, sizeof(lb)));
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, (H + 63u) >> 6, 1u, 1, 128, 1, 1);
+    }
+
+    void encode_solo_layer(int l, bool is_draft, const SoloFaParams& sfa, const SoloGdnParams& sgdn, bool linear_4dv = false) {
+        constexpr uint32_t B = Qwen38Config::SOLO_BLOCK; // 32
+        constexpr uint32_t H = Qwen38Config::H;
+        constexpr uint32_t I = Qwen38Config::INTER;
+        const auto& L = weights_.layers[l];
+        const auto& Q = weights_.solo.q4_layers[l];
+        const bool use_q4 = is_draft && weights_.solo.q4_draft;
+
+        if (use_q4) enc_rms_norm_i8g32(s_hidden_.gpu_addr, L.attn_norm.gpu_addr, B, H);
+        else        enc_rms_norm(s_hidden_.gpu_addr, L.attn_norm.gpu_addr, s_norm_.gpu_addr, B, H);
+        mm_enc_barrier(ctx_);
+
+        if (!L.is_full) {
+            uint32_t vid = gdn_id_[l];
+            if (use_q4) enc_q4_int8_linear_prequant(Q.in_proj_all, 0, s_proj_.gpu_addr, B, 1u, true);
+            else        enc_mlx8_linear(s_norm_.gpu_addr, L.gdn.in_proj_all, 0, s_proj_.gpu_addr, B, 1u);
+            mm_enc_barrier(ctx_);
+
+            uint64_t q_dst  = is_draft ? s_gdn_q_.gpu_addr  : ver_q_[vid].gpu_addr;
+            uint64_t k_dst  = is_draft ? s_gdn_k_.gpu_addr  : ver_k_[vid].gpu_addr;
+            uint64_t v_dst  = is_draft ? s_gdn_v_.gpu_addr  : ver_v_[vid].gpu_addr;
+            uint64_t gb_dst = is_draft ? s_gdn_gb_.gpu_addr : ver_gb_[vid].gpu_addr;
+            uint64_t sgpa   = mm_push_constants(ctx_, &sgdn, sizeof(sgdn));
+
+            mm_enc_set_pipeline(ctx_, p_gdn_conv_solo_);
+            mm_argtable_set_addr(at_, 0, s_proj_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, gdn_conv_[vid].gpu_addr);
+            mm_argtable_set_addr(at_, 2, L.gdn.conv_w.gpu_addr);
+            mm_argtable_set_addr(at_, 3, q_dst);
+            mm_argtable_set_addr(at_, 4, k_dst);
+            mm_argtable_set_addr(at_, 5, v_dst);
+            mm_argtable_set_addr(at_, 6, sgpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 80u, B, 1, 128, 1, 1);
+
+            GdnParams gp{B, B, sgdn.slot, 0u, 0u, 0u, num_slots_,
+                         Qwen38Config::GDN_CONV_DIM, Qwen38Config::GDN_IN_ALL_DIM, gdn_conv_stride_, gdn_ssm_stride_, Qwen38Config::RMS_EPS};
+            uint64_t gpa = mm_push_constants(ctx_, &gp, sizeof(gp));
+            mm_enc_set_pipeline(ctx_, p_gdn_gb_);
+            mm_argtable_set_addr(at_, 0, s_proj_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, L.gdn.A_log.gpu_addr);
+            mm_argtable_set_addr(at_, 2, L.gdn.dt_bias.gpu_addr);
+            mm_argtable_set_addr(at_, 3, gb_dst);
+            mm_argtable_set_addr(at_, 4, gpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, B, 1, 1, 64, 1, 1);
+
+            if (!is_draft) {
+                mm_enc_set_pipeline(ctx_, p_gdn_save_x_);
+                mm_argtable_set_addr(at_, 0, s_proj_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, ver_conv_x_[vid].gpu_addr);
+                mm_argtable_set_addr(at_, 2, gpa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, (Qwen38Config::GDN_CONV_DIM >> 2) / 256u, B, 1, 256, 1, 1);
+            }
+            mm_enc_barrier(ctx_);
+
+            if (is_draft || linear_4dv) {
+                mm_enc_set_pipeline(ctx_, p_gdn_rec_solodraft_4dv_);
+                mm_argtable_set_addr(at_, 0, q_dst);
+                mm_argtable_set_addr(at_, 1, k_dst);
+                mm_argtable_set_addr(at_, 2, v_dst);
+                mm_argtable_set_addr(at_, 3, gb_dst);
+                mm_argtable_set_addr(at_, 4, gdn_ssm_[vid].gpu_addr);
+                mm_argtable_set_addr(at_, 5, s_gdn_y_.gpu_addr);
+                mm_argtable_set_addr(at_, 6, sgpa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, 48u, 8u, 1, 128, 1, 1);
+            } else {
+                mm_enc_set_pipeline(ctx_, p_gdn_rec_solo_);
+                mm_argtable_set_addr(at_, 0, q_dst);
+                mm_argtable_set_addr(at_, 1, k_dst);
+                mm_argtable_set_addr(at_, 2, v_dst);
+                mm_argtable_set_addr(at_, 3, gb_dst);
+                mm_argtable_set_addr(at_, 4, gdn_ssm_[vid].gpu_addr);
+                mm_argtable_set_addr(at_, 5, s_gdn_y_.gpu_addr);
+                mm_argtable_set_addr(at_, 6, sgpa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, 48u, 16u, 1, 128, 1, 1);
+            }
+            mm_enc_barrier(ctx_);
+
+            mm_enc_set_pipeline(ctx_, p_gdn_norm_gate_);
+            mm_argtable_set_addr(at_, 0, s_gdn_y_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, s_proj_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, L.gdn.norm_w.gpu_addr);
+            mm_argtable_set_addr(at_, 3, s_attn_out_.gpu_addr);
+            mm_argtable_set_addr(at_, 4, gpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 48u, B, 1, 128, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            if (use_q4) {
+                // Overlap quant_i8 + lora_A_sk, then overlap Q4 out_proj_sk + lora_A_reduce -> saves 2 barriers/layer!
+                enc_quant_int8_g32(s_attn_out_.gpu_addr, B, Qwen38Config::GDN_V_DIM);
+                SplitKParams lsp{B, Qwen38Config::SOLO_LORA_RANK, Qwen38Config::GDN_V_DIM, 1u, 16u};
+                uint64_t lspa = mm_push_constants(ctx_, &lsp, sizeof(lsp));
+                mm_enc_set_pipeline(ctx_, p_lora_a_sk_);
+                mm_argtable_set_addr(at_, 0, s_attn_out_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, weights_.solo.lora_A[l].gpu_addr);
+                mm_argtable_set_addr(at_, 2, s_splitk2_.gpu_addr);
+                mm_argtable_set_addr(at_, 3, lspa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, Qwen38Config::SOLO_LORA_RANK >> 5, 1u, 16u, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+
+                uint64_t xq_addr = s_w_deq2_.gpu_addr, xs_addr = xq_addr + 1048576ull;
+                SplitKParams osp{B, Q.out_proj.N, Q.out_proj.K, 3u, 4u};
+                uint64_t ospa = mm_push_constants(ctx_, &osp, sizeof(osp));
+                mm_enc_set_pipeline(ctx_, p_q4_i8_bk64_db_sk_m32_);
+                mm_argtable_set_addr(at_, 0, xq_addr); mm_argtable_set_addr(at_, 1, xs_addr);
+                mm_argtable_set_addr(at_, 2, Q.out_proj.w.gpu_addr); mm_argtable_set_addr(at_, 3, Q.out_proj.s.gpu_addr);
+                mm_argtable_set_addr(at_, 4, s_splitk_.gpu_addr); mm_argtable_set_addr(at_, 5, ospa);
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, (Q.out_proj.N + 63u) >> 6, 1u, 4u, 64, 1, 1);
+
+                mm_enc_set_pipeline(ctx_, p_splitk_red_);
+                mm_argtable_set_addr(at_, 0, s_splitk2_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, s_solo_lora_tmp_.gpu_addr);
+                mm_argtable_set_addr(at_, 2, s_solo_lora_tmp_.gpu_addr);
+                mm_argtable_set_addr(at_, 3, lspa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_threads(ctx_, (B * Qwen38Config::SOLO_LORA_RANK) >> 2, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+
+                mm_enc_set_pipeline(ctx_, p_splitk_red_);
+                mm_argtable_set_addr(at_, 0, s_splitk_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, s_hidden_.gpu_addr);
+                mm_argtable_set_addr(at_, 2, s_hidden_.gpu_addr);
+                mm_argtable_set_addr(at_, 3, ospa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_threads(ctx_, (B * H) >> 2, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+
+                Mlx8Params lb{B, H, Qwen38Config::SOLO_LORA_RANK, 3u};
+                mm_enc_set_pipeline(ctx_, p_bf16_m32_solo_);
+                mm_argtable_set_addr(at_, 0, s_solo_lora_tmp_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, weights_.solo.lora_B[l].gpu_addr);
+                mm_argtable_set_addr(at_, 2, s_hidden_.gpu_addr);
+                mm_argtable_set_addr(at_, 3, s_hidden_.gpu_addr);
+                mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &lb, sizeof(lb)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, (H + 63u) >> 6, 1u, 1, 128, 1, 1);
+            } else {
+                enc_mlx8_linear(s_attn_out_.gpu_addr, L.gdn.out_proj, s_hidden_.gpu_addr, s_hidden_.gpu_addr, B, 3u);
+                if (is_draft) {
+                    mm_enc_barrier(ctx_);
+                    enc_solo_lora_add(l, s_attn_out_.gpu_addr, s_hidden_.gpu_addr, B, Qwen38Config::GDN_V_DIM);
                 }
             }
+            mm_enc_barrier(ctx_);
+        } else {
+            uint32_t vid = fa_id_[l];
+            if (use_q4) enc_q4_int8_linear_prequant(Q.qkv_proj, 0, s_proj_.gpu_addr, B, 1u, true);
+            else        enc_mlx8_linear(s_norm_.gpu_addr, L.fa.qkv_proj, 0, s_proj_.gpu_addr, B, 1u);
+            mm_enc_barrier(ctx_);
+
+            uint64_t sfpa = mm_push_constants(ctx_, &sfa, sizeof(sfa));
+            mm_enc_set_pipeline(ctx_, p_fa_prep_solo_);
+            mm_argtable_set_addr(at_, 0, s_proj_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, L.fa.q_norm.gpu_addr);
+            mm_argtable_set_addr(at_, 2, L.fa.k_norm.gpu_addr);
+            mm_argtable_set_addr(at_, 3, s_fa_q_.gpu_addr);
+            mm_argtable_set_addr(at_, 4, s_fa_gate_.gpu_addr);
+            mm_argtable_set_addr(at_, 5, s_solo_k_[vid].gpu_addr);
+            mm_argtable_set_addr(at_, 6, s_solo_v_[vid].gpu_addr);
+            mm_argtable_set_addr(at_, 7, sfpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, Qwen38Config::FA_Q_HEADS + Qwen38Config::FA_KV_HEADS, B, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            mm_enc_set_pipeline(ctx_, p_fa_dec_solo_);
+            mm_argtable_set_addr(at_, 0, s_fa_q_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, s_fa_gate_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, fa_k_cache_[vid].gpu_addr);
+            mm_argtable_set_addr(at_, 3, fa_v_cache_[vid].gpu_addr);
+            mm_argtable_set_addr(at_, 4, s_solo_k_[vid].gpu_addr);
+            mm_argtable_set_addr(at_, 5, s_solo_v_[vid].gpu_addr);
+            mm_argtable_set_addr(at_, 6, s_attn_out_.gpu_addr);
+            mm_argtable_set_addr(at_, 7, sfpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, Qwen38Config::FA_Q_HEADS, B, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+
+            if (use_q4) {
+                enc_quant_int8_g32(s_attn_out_.gpu_addr, B, Qwen38Config::FA_O_IN_DIM);
+                SplitKParams lsp{B, Qwen38Config::SOLO_LORA_RANK, Qwen38Config::FA_O_IN_DIM, 1u, 16u};
+                uint64_t lspa = mm_push_constants(ctx_, &lsp, sizeof(lsp));
+                mm_enc_set_pipeline(ctx_, p_lora_a_sk_);
+                mm_argtable_set_addr(at_, 0, s_attn_out_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, weights_.solo.lora_A[l].gpu_addr);
+                mm_argtable_set_addr(at_, 2, s_splitk2_.gpu_addr);
+                mm_argtable_set_addr(at_, 3, lspa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, Qwen38Config::SOLO_LORA_RANK >> 5, 1u, 16u, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+
+                uint64_t xq_addr = s_w_deq2_.gpu_addr, xs_addr = xq_addr + 1048576ull;
+                SplitKParams osp{B, Q.o_proj.N, Q.o_proj.K, 3u, 4u};
+                uint64_t ospa = mm_push_constants(ctx_, &osp, sizeof(osp));
+                mm_enc_set_pipeline(ctx_, p_q4_i8_bk64_db_sk_m32_);
+                mm_argtable_set_addr(at_, 0, xq_addr); mm_argtable_set_addr(at_, 1, xs_addr);
+                mm_argtable_set_addr(at_, 2, Q.o_proj.w.gpu_addr); mm_argtable_set_addr(at_, 3, Q.o_proj.s.gpu_addr);
+                mm_argtable_set_addr(at_, 4, s_splitk_.gpu_addr); mm_argtable_set_addr(at_, 5, ospa);
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, (Q.o_proj.N + 63u) >> 6, 1u, 4u, 64, 1, 1);
+
+                mm_enc_set_pipeline(ctx_, p_splitk_red_);
+                mm_argtable_set_addr(at_, 0, s_splitk2_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, s_solo_lora_tmp_.gpu_addr);
+                mm_argtable_set_addr(at_, 2, s_solo_lora_tmp_.gpu_addr);
+                mm_argtable_set_addr(at_, 3, lspa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_threads(ctx_, (B * Qwen38Config::SOLO_LORA_RANK) >> 2, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+
+                mm_enc_set_pipeline(ctx_, p_splitk_red_);
+                mm_argtable_set_addr(at_, 0, s_splitk_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, s_hidden_.gpu_addr);
+                mm_argtable_set_addr(at_, 2, s_hidden_.gpu_addr);
+                mm_argtable_set_addr(at_, 3, ospa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_threads(ctx_, (B * H) >> 2, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+
+                Mlx8Params lb{B, H, Qwen38Config::SOLO_LORA_RANK, 3u};
+                mm_enc_set_pipeline(ctx_, p_bf16_m32_solo_);
+                mm_argtable_set_addr(at_, 0, s_solo_lora_tmp_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, weights_.solo.lora_B[l].gpu_addr);
+                mm_argtable_set_addr(at_, 2, s_hidden_.gpu_addr);
+                mm_argtable_set_addr(at_, 3, s_hidden_.gpu_addr);
+                mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &lb, sizeof(lb)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, (H + 63u) >> 6, 1u, 1, 128, 1, 1);
+            } else {
+                enc_mlx8_linear(s_attn_out_.gpu_addr, L.fa.o_proj, s_hidden_.gpu_addr, s_hidden_.gpu_addr, B, 3u);
+                if (is_draft) {
+                    mm_enc_barrier(ctx_);
+                    enc_solo_lora_add(l, s_attn_out_.gpu_addr, s_hidden_.gpu_addr, B, Qwen38Config::FA_O_IN_DIM);
+                }
+            }
+            mm_enc_barrier(ctx_);
         }
+
+        // MLP
+        if (use_q4) {
+            enc_rms_norm_i8g32(s_hidden_.gpu_addr, L.ffn_norm.gpu_addr, B, H);
+            mm_enc_barrier(ctx_);
+            enc_q4_int8_gu_silu(0, Q.gate_proj, Q.up_proj, s_mlp_g_.gpu_addr, B, /*prequant=*/true);
+            mm_enc_barrier(ctx_);
+            enc_q4_int8_linear(s_mlp_g_.gpu_addr, Q.down_proj, s_hidden_.gpu_addr, s_hidden_.gpu_addr, B, 3u);
+        } else {
+            enc_rms_norm(s_hidden_.gpu_addr, L.ffn_norm.gpu_addr, s_norm_.gpu_addr, B, H);
+            mm_enc_barrier(ctx_);
+            const uint32_t SK = std::min(split_k_, 4u);
+            enc_mlx8_splitk_part(s_norm_.gpu_addr, L.gate_proj, s_splitk_.gpu_addr,  B, 1u, SK);
+            enc_mlx8_splitk_part(s_norm_.gpu_addr, L.up_proj,   s_splitk2_.gpu_addr, B, 1u, SK);
+            mm_enc_barrier(ctx_);
+            SplitKParams sp{B, I, H, 1u, SK};
+            mm_enc_set_pipeline(ctx_, p_splitk_gu_silu_);
+            mm_argtable_set_addr(at_, 0, s_splitk_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, s_splitk2_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_mlp_g_.gpu_addr);
+            mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &sp, sizeof(sp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_threads(ctx_, (B * I) >> 2, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+            enc_mlx8_linear(s_mlp_g_.gpu_addr, L.down_proj, s_hidden_.gpu_addr, s_hidden_.gpu_addr, B, 3u);
+        }
+        mm_enc_barrier(ctx_);
+        if (!is_draft && weights_.dflash.loaded) {
+            for (int t = 0; t < 5; ++t) {
+                if (Qwen38Config::DF_TAPS[t] == l) encode_capture_tap(B, t);
+            }
+        }
+    }
+
+    void encode_solo_commit(int slot) {
+        uint32_t n_commit = pending_solo_cnt_[slot];
+        if (n_commit == 0) return;
+        SoloCommitParams cp{};
+        cp.slot = (uint32_t)slot;
+        cp.in_buf = (uint32_t)gdn_cur_buf_[slot];
+        cp.num_slots = num_slots_;
+        cp.start_pos = pending_solo_pos_[slot];
+        cp.n_commit = n_commit;
+        cp.max_ctx = max_ctx_;
+        cp.slot_stride = fa_kv_stride_;
+        cp.conv_dim = Qwen38Config::GDN_CONV_DIM;
+        cp.conv_stride = gdn_conv_stride_;
+        cp.ssm_stride = gdn_ssm_stride_;
+        std::memcpy(cp.nodes, pending_solo_nodes_[slot], n_commit);
+        uint64_t cpa = mm_push_constants(ctx_, &cp, sizeof(cp));
+
+        for (uint32_t v = 0; v < Qwen38Config::NUM_FA_LAYERS; ++v) {
+            mm_enc_set_pipeline(ctx_, p_fa_commit_path_);
+            mm_argtable_set_addr(at_, 0, s_solo_k_[v].gpu_addr);
+            mm_argtable_set_addr(at_, 1, s_solo_v_[v].gpu_addr);
+            mm_argtable_set_addr(at_, 2, fa_k_cache_[v].gpu_addr);
+            mm_argtable_set_addr(at_, 3, fa_v_cache_[v].gpu_addr);
+            mm_argtable_set_addr(at_, 4, cpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, Qwen38Config::FA_KV_HEADS, n_commit, 1, 64, 1, 1);
+        }
+        for (uint32_t v = 0; v < Qwen38Config::NUM_GDN_LAYERS; ++v) {
+            mm_enc_set_pipeline(ctx_, p_gdn_conv_commit_path_);
+            mm_argtable_set_addr(at_, 0, ver_conv_x_[v].gpu_addr);
+            mm_argtable_set_addr(at_, 1, gdn_conv_[v].gpu_addr);
+            mm_argtable_set_addr(at_, 2, cpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 80u, 1, 1, 128, 1, 1);
+
+            mm_enc_set_pipeline(ctx_, p_gdn_ssm_commit_path_);
+            mm_argtable_set_addr(at_, 0, ver_q_[v].gpu_addr);
+            mm_argtable_set_addr(at_, 1, ver_k_[v].gpu_addr);
+            mm_argtable_set_addr(at_, 2, ver_v_[v].gpu_addr);
+            mm_argtable_set_addr(at_, 3, ver_gb_[v].gpu_addr);
+            mm_argtable_set_addr(at_, 4, gdn_ssm_[v].gpu_addr);
+            mm_argtable_set_addr(at_, 5, cpa);
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, 48u, 8u, 1, 128, 1, 1);
+        }
+        mm_enc_barrier(ctx_);
+        pending_solo_cnt_[slot] = 0;
+    }
+
+    void ensure_prefix_slot_alloc(uint32_t pi) {
+        auto& ps = prefix_pool_[pi];
+        if (ps.allocated) return;
+        for (uint32_t v = 0; v < Qwen38Config::NUM_FA_LAYERS; ++v) {
+            ps.fa_k[v] = p_arena_->alloc((size_t)fa_kv_stride_ * 2);
+            ps.fa_v[v] = p_arena_->alloc((size_t)fa_kv_stride_ * 2);
+        }
+        for (uint32_t v = 0; v < Qwen38Config::NUM_GDN_LAYERS; ++v) {
+            ps.gdn_conv[v] = p_arena_->alloc((size_t)gdn_conv_stride_ * 2);
+            ps.gdn_ssm[v]  = p_arena_->alloc((size_t)gdn_ssm_stride_ * 4);
+        }
+        if (weights_.dflash.loaded) {
+            for (uint32_t l = 0; l < Qwen38Config::DF_LAYERS; ++l) {
+                ps.df_k[l] = p_arena_->alloc((size_t)df_kv_stride_ * 2);
+                ps.df_v[l] = p_arena_->alloc((size_t)df_kv_stride_ * 2);
+            }
+        }
+        mm_residency_commit(ctx_);
+        ps.allocated = true;
     }
 
     void enc_rms_norm(uint64_t x, uint64_t w, uint64_t y, uint32_t B, uint32_t D) {
@@ -1545,8 +3132,8 @@ private:
             mm_enc_barrier(ctx_);
             enc_mlx8_linear_nohsum(x, w, aux, y, B, flags);
         } else if (B <= 32u && w.N <= Qwen38Config::INTER) {
-            // Move 37 R3: Coalesced 128B-burst Split-K NAX (default SK=4 on M5 Max, tunable via QWEN38_SPLIT_K on M5 Ultra)
-            const uint32_t SK = split_k_;
+            // Move 37 R3 + P4: Coalesced 128B-burst Split-K NAX (SK=6 optimal for B<=16 on M5 Ultra; SK<=4 optimal for B=17..32!)
+            const uint32_t SK = (B <= 16u) ? split_k_ : std::min(split_k_, 4u);
             SplitKParams sp{B, w.N, w.K, flags, SK};
             uint64_t spa = mm_push_constants(ctx_, &sp, sizeof(sp));
             bool use_bn16 = (B > 16u);
@@ -1586,9 +3173,9 @@ private:
             mm_enc_set_argtable(ctx_, at_);
             mm_enc_dispatch_tg(ctx_, use_bn16 ? ((w.N + 15u) >> 4) : ((w.N + 31u) >> 5), mt, 1, 128, 1, 1);
         } else if (B < 192u || w.N > Qwen38Config::INTER) {
+            // Move 37 R4: 8KB Coalesced 128B-burst BN=32 BK=128 MLX8 NAX for B=33..191 warm suffixes (0 dequant scratch traffic!)
             Mlx8Params p{B, w.N, w.K, flags};
-            bool use_8sg = (w.N < 10240u);
-            mm_enc_set_pipeline(ctx_, use_8sg ? p_mlx8_nax_m32_n128_ : p_mlx8_nax_m32_);
+            mm_enc_set_pipeline(ctx_, p_mlx8_bn32_m32_);
             mm_argtable_set_addr(at_, 0, x);
             mm_argtable_set_addr(at_, 1, w.w.gpu_addr);
             mm_argtable_set_addr(at_, 2, w.s.gpu_addr);
@@ -1597,42 +3184,185 @@ private:
             mm_argtable_set_addr(at_, 5, y);
             mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &p, sizeof(p)));
             mm_enc_set_argtable(ctx_, at_);
-            mm_enc_dispatch_tg(ctx_, (w.N + 63u) >> 6, (B + 31u) >> 5, 1, use_8sg ? 256 : 128, 1, 1);
+            mm_enc_dispatch_tg(ctx_, (w.N + 31u) >> 5, (B + 31u) >> 5, 1, 128, 1, 1);
         } else {
-            // Prefill B >= 64: 128-bit uint4 dequant MLX8 -> BF16 scratch + 128x128xdyn NAX!
-            DequantMlx8Params dp{w.N, w.K};
-            uint32_t total_g = w.N * (w.K >> 6);
-            mm_enc_set_pipeline(ctx_, p_deq_mlx8_);
-            mm_argtable_set_addr(at_, 0, w.w.gpu_addr);
-            mm_argtable_set_addr(at_, 1, w.s.gpu_addr);
-            mm_argtable_set_addr(at_, 2, w.b.gpu_addr);
-            mm_argtable_set_addr(at_, 3, s_w_deq_.gpu_addr);
-            mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &dp, sizeof(dp)));
-            mm_enc_set_argtable(ctx_, at_);
-            mm_enc_dispatch_tg(ctx_, (total_g + 63u) >> 6, 1, 1, 256, 1, 1);
-            mm_enc_barrier(ctx_);
-            enc_bf16_linear(x, s_w_deq_.gpu_addr, aux, y, B, w.N, w.K, flags);
+            if (prefill_mode_ == 2 && (B >= 128u) && (w.K & 63u) == 0u) {
+                enc_quant_int8(x, B, w.K);
+                mm_enc_barrier(ctx_);
+                enc_mlx8_int8_linear_prequant(w, aux, y, B, flags, (B >= 128u));
+            } else if (prefill_mode_ == 1 && (B >= 128u) && (w.K & 63u) == 0u) {
+                Mlx8Params mp{B, w.N, w.K, flags};
+                mm_enc_set_pipeline(ctx_, p_mlx8_128x64_sb_);
+                mm_argtable_set_addr(at_, 0, x);
+                mm_argtable_set_addr(at_, 1, w.w.gpu_addr);
+                mm_argtable_set_addr(at_, 2, w.s.gpu_addr);
+                mm_argtable_set_addr(at_, 3, w.b.gpu_addr);
+                mm_argtable_set_addr(at_, 4, aux ? aux : y);
+                mm_argtable_set_addr(at_, 5, y);
+                mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &mp, sizeof(mp)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, (w.N + 63u) >> 6, (B + 127u) >> 7, 1, 128, 1, 1);
+            } else {
+                // Fallback: 128-bit uint4 dequant MLX8 -> BF16 scratch + 128x128xdyn NAX!
+                DequantMlx8Params dp{w.N, w.K};
+                uint32_t total_g = w.N * (w.K >> 6);
+                mm_enc_set_pipeline(ctx_, p_deq_mlx8_);
+                mm_argtable_set_addr(at_, 0, w.w.gpu_addr);
+                mm_argtable_set_addr(at_, 1, w.s.gpu_addr);
+                mm_argtable_set_addr(at_, 2, w.b.gpu_addr);
+                mm_argtable_set_addr(at_, 3, s_w_deq_.gpu_addr);
+                mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &dp, sizeof(dp)));
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, (total_g + 63u) >> 6, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+                enc_bf16_linear(x, s_w_deq_.gpu_addr, aux, y, B, w.N, w.K, flags);
+            }
         }
     }
 
-    void enc_q4_linear(uint64_t x, const Q4Linear& w, uint64_t aux, uint64_t y, uint32_t B, uint32_t flags) {
-        Q8GemvParams p{B, w.N, w.K, flags};
-        mm_argtable_set_addr(at_, 0, x); mm_argtable_set_addr(at_, 1, w.w.gpu_addr);
-        mm_argtable_set_addr(at_, 2, w.s.gpu_addr); mm_argtable_set_addr(at_, 3, aux ? aux : y);
-        mm_argtable_set_addr(at_, 4, y); mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &p, sizeof(p)));
+    void enc_quant_int8(uint64_t x, uint32_t M, uint32_t K) {
+        uint32_t kg = K >> 6;
+        uint32_t M_pad = (M + 127u) & ~127u;
+        uint64_t base = s_w_deq2_.gpu_addr;
+        uint64_t xq_addr   = base;
+        uint64_t xs_addr   = base + 36700160ull;
+        uint64_t xhi_addr  = base + 39845888ull;
+        uint64_t xlo_addr  = base + 41943040ull;
+        QuantInt8Params qp{M, K, kg, M_pad};
+        mm_enc_set_pipeline(ctx_, p_quant_i8_);
+        mm_argtable_set_addr(at_, 0, x);
+        mm_argtable_set_addr(at_, 1, xq_addr);
+        mm_argtable_set_addr(at_, 2, xs_addr);
+        mm_argtable_set_addr(at_, 3, xhi_addr);
+        mm_argtable_set_addr(at_, 4, xlo_addr);
+        mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &qp, sizeof(qp)));
         mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, (kg + 15u) >> 4, M_pad, 1, 128, 1, 1);
+    }
+
+    void enc_mlx8_int8_linear_prequant(const Mlx8Linear& w, uint64_t aux, uint64_t y, uint32_t B, uint32_t flags, bool use_128) {
+        uint64_t base = s_w_deq2_.gpu_addr;
+        uint64_t xq_addr   = base;
+        uint64_t xs_addr   = base + 36700160ull;
+        uint64_t xhi_addr  = base + 39845888ull;
+        uint64_t xlo_addr  = base + 41943040ull;
+        Mlx8Params mp{B, w.N, w.K, flags};
+        mm_enc_set_pipeline(ctx_, use_128 ? p_mlx8_i8_128_ : p_mlx8_i8_64_);
+        mm_argtable_set_addr(at_, 0, xq_addr);
+        mm_argtable_set_addr(at_, 1, xs_addr);
+        mm_argtable_set_addr(at_, 2, xhi_addr);
+        mm_argtable_set_addr(at_, 3, xlo_addr);
+        mm_argtable_set_addr(at_, 4, w.w.gpu_addr);
+        mm_argtable_set_addr(at_, 5, w.s.gpu_addr);
+        mm_argtable_set_addr(at_, 6, w.b.gpu_addr);
+        mm_argtable_set_addr(at_, 7, aux ? aux : y);
+        mm_argtable_set_addr(at_, 8, y);
+        mm_argtable_set_addr(at_, 9, mm_push_constants(ctx_, &mp, sizeof(mp)));
+        mm_enc_set_argtable(ctx_, at_);
+        if (use_128) mm_enc_dispatch_tg(ctx_, (w.N + 63u) >> 6, (B + 127u) >> 7, 1, 256, 1, 1);
+        else         mm_enc_dispatch_tg(ctx_, (w.N + 63u) >> 6, (B + 63u) >> 6, 1, 128, 1, 1);
+    }
+
+    void enc_gdn_wy_prefill(uint32_t vid, uint32_t cur_slot, uint32_t B,
+                            uint64_t q_src, uint64_t k_src, uint64_t v_src, const GdnWeights& gdn) {
+        uint32_t num_chunks = (B + 31u) >> 5;
+        uint64_t base = s_w_deq_.gpu_addr; // Zero-RSS alias inside 178 MiB s_w_deq_ (needs 102 MiB for B<=2048!)
+        uint64_t wy_W     = base;
+        uint64_t wy_U     = base + 25165824ull;
+        uint64_t wy_Q     = base + 50331648ull;
+        uint64_t wy_K     = base + 75497472ull;
+        uint64_t wy_intra = base + 100663296ull;
+        uint64_t wy_cdec  = base + 106954752ull;
+        GdnWyParams wp{B, num_chunks, Qwen38Config::GDN_IN_ALL_DIM, cur_slot, gdn_ssm_stride_};
+        uint64_t wpa = mm_push_constants(ctx_, &wp, sizeof(wp));
+        mm_enc_set_pipeline(ctx_, p_gdn_wy_prep_);
+        mm_argtable_set_addr(at_, 0, q_src);
+        mm_argtable_set_addr(at_, 1, k_src);
+        mm_argtable_set_addr(at_, 2, v_src);
+        mm_argtable_set_addr(at_, 3, s_proj_.gpu_addr);
+        mm_argtable_set_addr(at_, 4, gdn.A_log.gpu_addr);
+        mm_argtable_set_addr(at_, 5, gdn.dt_bias.gpu_addr);
+        mm_argtable_set_addr(at_, 6, wy_W);
+        mm_argtable_set_addr(at_, 7, wy_U);
+        mm_argtable_set_addr(at_, 8, wy_Q);
+        mm_argtable_set_addr(at_, 9, wy_K);
+        mm_argtable_set_addr(at_, 10, wy_intra);
+        mm_argtable_set_addr(at_, 11, wy_cdec);
+        mm_argtable_set_addr(at_, 12, wpa);
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, num_chunks, 48u, 1, 128, 1, 1);
+        mm_enc_barrier(ctx_);
+
+        mm_enc_set_pipeline(ctx_, p_gdn_wy_scan_);
+        mm_argtable_set_addr(at_, 0, wy_W);
+        mm_argtable_set_addr(at_, 1, wy_U);
+        mm_argtable_set_addr(at_, 2, wy_Q);
+        mm_argtable_set_addr(at_, 3, wy_K);
+        mm_argtable_set_addr(at_, 4, wy_intra);
+        mm_argtable_set_addr(at_, 5, wy_cdec);
+        mm_argtable_set_addr(at_, 6, gdn_ssm_[vid].gpu_addr);
+        mm_argtable_set_addr(at_, 7, s_gdn_y_.gpu_addr);
+        mm_argtable_set_addr(at_, 8, wpa);
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, 4u, 48u, 1, 128, 1, 1);
+    }
+
+    void enc_q4_splitk_part(uint64_t x, const Q4Linear& w, uint64_t c_part, uint32_t B, uint32_t flags, uint32_t split_k) {
+        SplitKParams sp{B, w.N, w.K, flags, split_k};
+        MMPipeline* p = (B <= 8u) ? p_q4_bn32_sk_m8_ : ((B <= 16u) ? p_q4_bn32_sk_m16_ : p_q4_bn32_sk_m32_);
+        uint32_t mt = (B <= 8u) ? 1u : ((B <= 16u) ? ((B + 15u) >> 4) : ((B + 31u) >> 5));
+        mm_enc_set_pipeline(ctx_, p);
+        mm_argtable_set_addr(at_, 0, x);
+        mm_argtable_set_addr(at_, 1, w.w.gpu_addr);
+        mm_argtable_set_addr(at_, 2, w.s.gpu_addr);
+        mm_argtable_set_addr(at_, 3, c_part);
+        mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &sp, sizeof(sp)));
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, (w.N + 31u) >> 5, mt, split_k, 128, 1, 1);
+    }
+
+    void enc_q4_linear(uint64_t x, const Q4Linear& w, uint64_t aux, uint64_t y, uint32_t B, uint32_t flags) {
         if (B <= 5u) {
+            Q8GemvParams p{B, w.N, w.K, flags};
             mm_enc_set_pipeline(ctx_, p_q4_mb_);
+            mm_argtable_set_addr(at_, 0, x); mm_argtable_set_addr(at_, 1, w.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, w.s.gpu_addr); mm_argtable_set_addr(at_, 3, aux ? aux : y);
+            mm_argtable_set_addr(at_, 4, y); mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &p, sizeof(p)));
+            mm_enc_set_argtable(ctx_, at_);
             mm_enc_dispatch_tg(ctx_, (w.N + 3u) >> 2, (B + 7u) >> 3, 1, 128, 1, 1);
-        } else if (B <= 8u) {
-            mm_enc_set_pipeline(ctx_, p_q4_nax_m8_);
-            mm_enc_dispatch_tg(ctx_, (w.N + 63u) >> 6, 1, 1, 128, 1, 1);
-        } else if (B <= 16u) {
-            mm_enc_set_pipeline(ctx_, p_q4_nax_m16_);
-            mm_enc_dispatch_tg(ctx_, (w.N + 63u) >> 6, (B + 15u) >> 4, 1, 128, 1, 1);
+        } else if (B <= 32u && w.N <= Qwen38Config::INTER && (w.K & 127u) == 0u) {
+            // Move 37 R4: 8KB Coalesced BN=32 BK=128 Magic-FP16 Split-K Q4_0 NAX (SK<=4 optimal for Q4 DFlash2!)
+            const uint32_t SK = std::min(split_k_, 4u);
+            enc_q4_splitk_part(x, w, s_splitk_.gpu_addr, B, flags, SK);
+            mm_enc_barrier(ctx_);
+            SplitKParams sp{B, w.N, w.K, flags, SK};
+            mm_enc_set_pipeline(ctx_, p_splitk_red_);
+            mm_argtable_set_addr(at_, 0, s_splitk_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, aux ? aux : y);
+            mm_argtable_set_addr(at_, 2, y);
+            mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &sp, sizeof(sp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_threads(ctx_, (B * w.N) >> 2, 1, 1, 256, 1, 1);
+        } else if ((w.K & 127u) == 0u) {
+            // 4-SG 8KB Coalesced BN=32 BK=128 Magic-FP16 Q4_0 NAX (lm_head_q4 & prefill B>32 ingest!)
+            Q8GemvParams p{B, w.N, w.K, flags};
+            MMPipeline* pipe = (B <= 8u) ? p_q4_bn32_m8_ : ((B <= 16u) ? p_q4_bn32_m16_ : p_q4_bn32_m32_);
+            uint32_t mt = (B <= 8u) ? 1u : ((B <= 16u) ? ((B + 15u) >> 4) : ((B + 31u) >> 5));
+            mm_enc_set_pipeline(ctx_, pipe);
+            mm_argtable_set_addr(at_, 0, x); mm_argtable_set_addr(at_, 1, w.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, w.s.gpu_addr); mm_argtable_set_addr(at_, 3, aux ? aux : y);
+            mm_argtable_set_addr(at_, 4, y); mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &p, sizeof(p)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_tg(ctx_, (w.N + 31u) >> 5, mt, 1, 128, 1, 1);
         } else {
-            mm_enc_set_pipeline(ctx_, p_q4_nax_m32_);
-            mm_enc_dispatch_tg(ctx_, (w.N + 63u) >> 6, (B + 31u) >> 5, 1, 128, 1, 1);
+            Q8GemvParams p{B, w.N, w.K, flags};
+            mm_argtable_set_addr(at_, 0, x); mm_argtable_set_addr(at_, 1, w.w.gpu_addr);
+            mm_argtable_set_addr(at_, 2, w.s.gpu_addr); mm_argtable_set_addr(at_, 3, aux ? aux : y);
+            mm_argtable_set_addr(at_, 4, y); mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &p, sizeof(p)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_set_pipeline(ctx_, (B <= 8u) ? p_q4_nax_m8_ : ((B <= 16u) ? p_q4_nax_m16_ : p_q4_nax_m32_));
+            uint32_t mt = (B <= 8u) ? 1u : ((B <= 16u) ? ((B + 15u) >> 4) : ((B + 31u) >> 5));
+            mm_enc_dispatch_tg(ctx_, (w.N + 63u) >> 6, mt, 1, 128, 1, 1);
         }
     }
 
@@ -1645,8 +3375,21 @@ private:
             mm_argtable_set_addr(at_, 3, wu.w.gpu_addr); mm_argtable_set_addr(at_, 4, wu.s.gpu_addr);
             mm_argtable_set_addr(at_, 5, y); mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &p, sizeof(p)));
             mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, (wg.N + 3u) >> 2, (B + 7u) >> 3, 1, 128, 1, 1);
+        } else if (B <= 32u) {
+            // Move 37 R4: Parallel Split-K Q4 Gate+Up -> Fused splitk_reduce_gu_silu (SK<=4 optimal!)
+            const uint32_t SK = std::min(split_k_, 4u);
+            enc_q4_splitk_part(x, wg, s_splitk_.gpu_addr,  B, 1u, SK);
+            enc_q4_splitk_part(x, wu, s_splitk2_.gpu_addr, B, 1u, SK);
+            mm_enc_barrier(ctx_);
+            SplitKParams sp{B, wg.N, wg.K, 1u, SK};
+            mm_enc_set_pipeline(ctx_, p_splitk_gu_silu_);
+            mm_argtable_set_addr(at_, 0, s_splitk_.gpu_addr);
+            mm_argtable_set_addr(at_, 1, s_splitk2_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, y);
+            mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &sp, sizeof(sp)));
+            mm_enc_set_argtable(ctx_, at_);
+            mm_enc_dispatch_threads(ctx_, (B * wg.N) >> 2, 1, 1, 256, 1, 1);
         } else {
-            // B=6..32: Direct Q4 NAX gate + up -> SiLU! Beats scalar FP32 GEMV on B=8 AND reads weights ONCE for c2..c4!
             enc_q4_linear(x, wg, 0, s_mlp_g_.gpu_addr, B, 1u);
             enc_q4_linear(x, wu, 0, s_mlp_u_.gpu_addr, B, 1u);
             mm_enc_barrier(ctx_);
@@ -1677,7 +3420,7 @@ private:
     }
 
     void encode_one_layer(int l, uint32_t B, uint32_t toks_per_slot, int slot,
-                          uint32_t start_pos, bool verify_mode, bool tree_mode = false) {
+                          uint32_t start_pos, bool verify_mode, bool tree_mode = false, uint32_t tree_n_prim = 1u) {
         constexpr uint32_t H = Qwen38Config::H;
         constexpr uint32_t I = Qwen38Config::INTER;
         const auto& L = weights_.layers[l];
@@ -1693,7 +3436,7 @@ private:
             for (uint32_t s = 0; s < num_slots_; ++s) if (gdn_cur_buf_[s]) in_mask |= (1u << s);
             // CRITICAL: mask ~in_mask to 16 bits so bit 31 (tree_mode flag) is ONLY set when tree_mode == true!
             uint32_t out_mask = verify_mode ? ((~in_mask) & 0xFFFFu) : in_mask;
-            if (tree_mode) out_mask |= 0x80000000u;
+            if (tree_mode) out_mask |= 0x80000000u | ((tree_n_prim & 0xFu) << 24);
             uint32_t n_streams = B / toks_per_slot;
 
             if (B <= 5u) enc_mlx8_linear_nohsum(s_norm_.gpu_addr, L.gdn.in_proj_all, 0, s_proj_.gpu_addr, B, 1u);
@@ -1736,14 +3479,16 @@ private:
                 mm_enc_dispatch_tg(ctx_, 80u, n_streams, 1, 128, 1, 1);
             }
 
-            mm_enc_set_pipeline(ctx_, p_gdn_gb_);
-            mm_argtable_set_addr(at_, 0, s_proj_.gpu_addr);
-            mm_argtable_set_addr(at_, 1, L.gdn.A_log.gpu_addr);
-            mm_argtable_set_addr(at_, 2, L.gdn.dt_bias.gpu_addr);
-            mm_argtable_set_addr(at_, 3, gb_dst);
-            mm_argtable_set_addr(at_, 4, gpa);
-            mm_enc_set_argtable(ctx_, at_);
-            mm_enc_dispatch_tg(ctx_, B, 1, 1, 64, 1, 1);
+            if (!(use_conv_pf && use_gdn_wy_)) {
+                mm_enc_set_pipeline(ctx_, p_gdn_gb_);
+                mm_argtable_set_addr(at_, 0, s_proj_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, L.gdn.A_log.gpu_addr);
+                mm_argtable_set_addr(at_, 2, L.gdn.dt_bias.gpu_addr);
+                mm_argtable_set_addr(at_, 3, gb_dst);
+                mm_argtable_set_addr(at_, 4, gpa);
+                mm_enc_set_argtable(ctx_, at_);
+                mm_enc_dispatch_tg(ctx_, B, 1, 1, 64, 1, 1);
+            }
 
             if (verify_mode) {
                 mm_enc_set_pipeline(ctx_, p_gdn_save_x_);
@@ -1762,7 +3507,10 @@ private:
                                 (size_t)gdn_conv_stride_ * 2);
             }
 
-            if (toks_per_slot >= 4u) {
+            if (use_conv_pf && use_gdn_wy_) {
+                uint32_t cur_s = (uint32_t)slot + (((in_mask >> slot) & 1u) ? num_slots_ : 0u);
+                enc_gdn_wy_prefill(vid, cur_s, B, q_dst, k_dst, v_dst, L.gdn);
+            } else if (toks_per_slot >= 4u) {
                 mm_enc_set_pipeline(ctx_, p_gdn_rec_4dv_);
                 mm_argtable_set_addr(at_, 0, q_dst);
                 mm_argtable_set_addr(at_, 1, k_dst);
@@ -1812,7 +3560,7 @@ private:
             mm_enc_barrier(ctx_);
 
             FaPrepParams fp{B, Qwen38Config::FA_Q_HEADS, Qwen38Config::FA_KV_HEADS, Qwen38Config::FA_HEAD_DIM,
-                            Qwen38Config::FA_QKV_DIM, max_ctx_, (use_prefill_nax && !tree_mode) ? 1u : 0u, fa_kv_stride_,
+                            Qwen38Config::FA_QKV_DIM, max_ctx_, tree_mode ? tree_n_prim : (use_prefill_nax ? 1u : 0u), fa_kv_stride_,
                             Qwen38Config::ROPE_THETA, Qwen38Config::RMS_EPS};
             if (tree_mode) {
                 mm_enc_set_pipeline(ctx_, p_fa_prep_tree_);
@@ -1847,7 +3595,7 @@ private:
             }
             mm_enc_barrier(ctx_);
 
-            FaAttnParams ap{B, start_pos, (uint32_t)slot, Qwen38Config::FA_Q_HEADS, Qwen38Config::FA_KV_HEADS,
+            FaAttnParams ap{B, start_pos, tree_mode ? tree_n_prim : (uint32_t)slot, Qwen38Config::FA_Q_HEADS, Qwen38Config::FA_KV_HEADS,
                             max_ctx_, fa_kv_stride_, 1.0f / std::sqrt((float)Qwen38Config::FA_HEAD_DIM)};
             if (tree_mode) {
                 mm_enc_set_pipeline(ctx_, p_fa_dec_tree_);
@@ -1930,8 +3678,8 @@ private:
             mm_enc_barrier(ctx_);
             enc_mlx8_linear_nohsum(s_mlp_g_.gpu_addr, L.down_proj, s_hidden_.gpu_addr, s_hidden_.gpu_addr, B, 3u);
         } else if (B <= 32u) {
-            // Move 37 R3: Parallel Split-K Gate+Up -> Fused splitk_reduce_gu_silu -> Split-K Down!
-            const uint32_t SK = split_k_;
+            // Move 37 R3 + P4: Parallel Split-K Gate+Up -> Fused splitk_reduce_gu_silu (SK=6 for B<=16, SK<=4 for B=17..32!)
+            const uint32_t SK = (B <= 16u) ? split_k_ : std::min(split_k_, 4u);
             enc_mlx8_splitk_part(s_norm_.gpu_addr, L.gate_proj, s_splitk_.gpu_addr,  B, 1u, SK);
             enc_mlx8_splitk_part(s_norm_.gpu_addr, L.up_proj,   s_splitk2_.gpu_addr, B, 1u, SK);
             mm_enc_barrier(ctx_);
@@ -1943,6 +3691,31 @@ private:
             mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &sp, sizeof(sp)));
             mm_enc_set_argtable(ctx_, at_);
             mm_enc_dispatch_threads(ctx_, (B * I) >> 2, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+            enc_mlx8_linear(s_mlp_g_.gpu_addr, L.down_proj, s_hidden_.gpu_addr, s_hidden_.gpu_addr, B, 3u);
+        } else if (B >= 192u && prefill_mode_ == 2) {
+            // Quantize s_norm_ ONCE for BOTH gate_proj & up_proj -> 230-TOPS INT8 NAX!
+            enc_quant_int8(s_norm_.gpu_addr, B, H);
+            mm_enc_barrier(ctx_);
+            enc_mlx8_int8_linear_prequant(L.gate_proj, 0, s_mlp_g_.gpu_addr, B, 1u, true);
+            enc_mlx8_int8_linear_prequant(L.up_proj,   0, s_mlp_u_.gpu_addr, B, 1u, true);
+            mm_enc_barrier(ctx_);
+            PairElemParams pp{B * I};
+            mm_enc_set_pipeline(ctx_, p_silu_pair_);
+            mm_argtable_set_addr(at_, 0, s_mlp_g_.gpu_addr); mm_argtable_set_addr(at_, 1, s_mlp_u_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_mlp_g_.gpu_addr); mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &pp, sizeof(pp)));
+            mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_threads(ctx_, (pp.n + 3u) >> 2, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+            enc_mlx8_linear(s_mlp_g_.gpu_addr, L.down_proj, s_hidden_.gpu_addr, s_hidden_.gpu_addr, B, 3u);
+        } else if (B >= 192u && prefill_mode_ == 1) {
+            enc_mlx8_linear(s_norm_.gpu_addr, L.gate_proj, 0, s_mlp_g_.gpu_addr, B, 1u);
+            enc_mlx8_linear(s_norm_.gpu_addr, L.up_proj,   0, s_mlp_u_.gpu_addr, B, 1u);
+            mm_enc_barrier(ctx_);
+            PairElemParams pp{B * I};
+            mm_enc_set_pipeline(ctx_, p_silu_pair_);
+            mm_argtable_set_addr(at_, 0, s_mlp_g_.gpu_addr); mm_argtable_set_addr(at_, 1, s_mlp_u_.gpu_addr);
+            mm_argtable_set_addr(at_, 2, s_mlp_g_.gpu_addr); mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &pp, sizeof(pp)));
+            mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_threads(ctx_, (pp.n + 3u) >> 2, 1, 1, 256, 1, 1);
             mm_enc_barrier(ctx_);
             enc_mlx8_linear(s_mlp_g_.gpu_addr, L.down_proj, s_hidden_.gpu_addr, s_hidden_.gpu_addr, B, 3u);
         } else if (B >= 192u) {
@@ -1993,7 +3766,7 @@ private:
     }
 
     void encode_target(uint32_t B, uint32_t toks_per_slot, int slot, uint32_t start_pos,
-                       bool compute_all_logits, bool capture_dflash_h, bool verify_mode, bool tree_mode = false) {
+                       bool compute_all_logits, bool capture_dflash_h, bool verify_mode, bool tree_mode = false, uint32_t tree_n_prim = 1u) {
         constexpr uint32_t H = Qwen38Config::H;
         {
             EmbedParams ep{B, H};
@@ -2008,7 +3781,7 @@ private:
         }
 
         for (int l = 0; l < (int)Qwen38Config::NUM_LAYERS; ++l) {
-            encode_one_layer(l, B, toks_per_slot, slot, start_pos, verify_mode, tree_mode);
+            encode_one_layer(l, B, toks_per_slot, slot, start_pos, verify_mode, tree_mode, tree_n_prim);
             if (capture_dflash_h && weights_.dflash.loaded) {
                 for (int t = 0; t < 5; ++t) {
                     if (Qwen38Config::DF_TAPS[t] == l) encode_capture_tap(B, t);
@@ -2119,45 +3892,24 @@ private:
         mm_cmd_submit_and_wait(ctx_, nullptr);
     }
 
-    void flush_slot_pending(int slot) {
-        bool need_gdn = (pending_gdn_commit_[slot] > 0);
-        bool need_df  = (pending_df_cnt_[slot] > 0 && weights_.dflash.loaded);
-        if (!need_gdn && !need_df) return;
-        mm_cmd_begin(ctx_);
-        mm_enc_begin(ctx_);
-        if (need_gdn) { encode_gdn_commit_prefix(slot, pending_gdn_commit_[slot], pending_gdn_row_off_[slot]); pending_gdn_commit_[slot] = 0; }
-        if (need_df)  { encode_dflash_ingest(slot, pending_df_row_off_[slot], pending_df_cnt_[slot], pending_df_pos_[slot]); pending_df_cnt_[slot] = 0; }
-        mm_enc_end(ctx_);
-        mm_cmd_submit_and_wait(ctx_, nullptr);
+    void encode_tree_kv_commit(int slot, uint32_t tree_idx, uint32_t start_pos, uint32_t n_commit) {
+        size_t copy_bytes = (size_t)n_commit * Qwen38Config::FA_HEAD_DIM * 2;
+        for (uint32_t v = 0; v < Qwen38Config::NUM_FA_LAYERS; ++v) {
+            size_t slot_off = (size_t)slot * fa_kv_stride_ * 2;
+            for (uint32_t h = 0; h < Qwen38Config::FA_KV_HEADS; ++h) {
+                size_t dst_off = slot_off + ((size_t)h * max_ctx_ + start_pos) * Qwen38Config::FA_HEAD_DIM * 2;
+                size_t src_off = ((size_t)tree_idx * Qwen38Config::FA_KV_HEADS + h) * 8u * Qwen38Config::FA_HEAD_DIM * 2;
+                mm_enc_copy_buf(ctx_, s_tree_k_[v].buf, s_tree_k_[v].offset + src_off,
+                                fa_k_cache_[v].buf, fa_k_cache_[v].offset + dst_off, copy_bytes);
+                mm_enc_copy_buf(ctx_, s_tree_v_[v].buf, s_tree_v_[v].offset + src_off,
+                                fa_v_cache_[v].buf, fa_v_cache_[v].offset + dst_off, copy_bytes);
+            }
+        }
+        mm_enc_barrier(ctx_);
     }
-    void flush_all_pending() { for (uint32_t s = 0; s < num_slots_; ++s) flush_slot_pending((int)s); }
 
-    void encode_flush_all_pending() {
-        for (uint32_t s = 0; s < num_slots_; ++s) {
-            if (pending_gdn_commit_[s] > 0) {
-                encode_gdn_commit_prefix((int)s, pending_gdn_commit_[s], pending_gdn_row_off_[s]);
-                pending_gdn_commit_[s] = 0;
-            }
-        }
-        if (!weights_.dflash.loaded) return;
-        // Move 37 R3: Batched multi-slot DFlash2 context ingest (reads fc_w & 5L k/v ONCE for all active slots!)
-        uint32_t tot_cnt = 0;
-        uint32_t* rows_p  = static_cast<uint32_t*>(s_df_ing_rows_.cpu_ptr);
-        int32_t*  slots_p = static_cast<int32_t*>(s_df_ing_slots_.cpu_ptr);
-        uint32_t* pos_p   = static_cast<uint32_t*>(s_df_ing_pos_.cpu_ptr);
-        for (uint32_t s = 0; s < num_slots_; ++s) {
-            uint32_t cnt = pending_df_cnt_[s];
-            if (cnt == 0) continue;
-            for (uint32_t k = 0; k < cnt; ++k) {
-                rows_p[tot_cnt]  = pending_df_row_off_[s] + k;
-                slots_p[tot_cnt] = (int32_t)s;
-                pos_p[tot_cnt]   = pending_df_pos_[s] + k;
-                ++tot_cnt;
-            }
-            pending_df_cnt_[s] = 0;
-        }
-        if (tot_cnt == 0) return;
-
+    void encode_dflash_ingest_gather(uint32_t tot_cnt) {
+        if (tot_cnt == 0 || !weights_.dflash.loaded) return;
         constexpr uint32_t H = Qwen38Config::H;
         const auto& DF = weights_.dflash;
         {
@@ -2205,6 +3957,90 @@ private:
             mm_enc_dispatch_tg(ctx_, Qwen38Config::DF_KV_HEADS, tot_cnt, 1, 128, 1, 1);
             mm_enc_barrier(ctx_);
         }
+    }
+
+    void flush_slot_pending(int slot) {
+        bool need_solo    = (pending_solo_cnt_[slot] > 0);
+        bool need_tkv     = (pending_tree_kv_cnt_[slot] > 0);
+        bool need_gdn     = (pending_gdn_commit_[slot] > 0);
+        bool need_df      = (pending_df_cnt_[slot] > 0 && weights_.dflash.loaded);
+        bool need_solo_df = (pending_solo_df_cnt_[slot] > 0 && weights_.dflash.loaded);
+        if (!need_solo && !need_tkv && !need_gdn && !need_df && !need_solo_df) return;
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        if (need_solo) { encode_solo_commit(slot); }
+        if (need_tkv) { encode_tree_kv_commit(slot, pending_tree_kv_src_[slot], pending_tree_kv_pos_[slot], pending_tree_kv_cnt_[slot]); pending_tree_kv_cnt_[slot] = 0; }
+        if (need_gdn) { encode_gdn_commit_prefix(slot, pending_gdn_commit_[slot], pending_gdn_row_off_[slot]); pending_gdn_commit_[slot] = 0; }
+        if (need_df)  { encode_dflash_ingest(slot, pending_df_row_off_[slot], pending_df_cnt_[slot], pending_df_pos_[slot]); pending_df_cnt_[slot] = 0; }
+        if (need_solo_df) {
+            uint32_t cnt = pending_solo_df_cnt_[slot];
+            uint32_t* rows_p  = static_cast<uint32_t*>(s_df_ing_rows_.cpu_ptr);
+            int32_t*  slots_p = static_cast<int32_t*>(s_df_ing_slots_.cpu_ptr);
+            uint32_t* pos_p   = static_cast<uint32_t*>(s_df_ing_pos_.cpu_ptr);
+            for (uint32_t k = 0; k < cnt; ++k) {
+                rows_p[k]  = (uint32_t)pending_solo_nodes_[slot][k];
+                slots_p[k] = slot;
+                pos_p[k]   = pending_solo_pos_[slot] + k;
+            }
+            pending_solo_df_cnt_[slot] = 0;
+            encode_dflash_ingest_gather(cnt);
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+    }
+    void flush_all_pending() { for (uint32_t s = 0; s < num_slots_; ++s) flush_slot_pending((int)s); }
+
+    void encode_flush_all_pending() {
+        for (uint32_t s = 0; s < num_slots_; ++s) {
+            if (pending_solo_cnt_[s] > 0) encode_solo_commit((int)s);
+            if (pending_tree_kv_cnt_[s] > 0) {
+                encode_tree_kv_commit((int)s, pending_tree_kv_src_[s], pending_tree_kv_pos_[s], pending_tree_kv_cnt_[s]);
+                pending_tree_kv_cnt_[s] = 0;
+            }
+            if (pending_gdn_commit_[s] > 0) {
+                encode_gdn_commit_prefix((int)s, pending_gdn_commit_[s], pending_gdn_row_off_[s]);
+                pending_gdn_commit_[s] = 0;
+            }
+        }
+        if (!weights_.dflash.loaded) return;
+        // Move 37 R3 + Prompt 4: Batched multi-slot DFlash2 context ingest (handles DFlash2 + SoloSpec + N-Gram!)
+        for (uint32_t s = 0; s < num_slots_; ++s) {
+            if (pending_df_cnt_[s] > MAX_VERIFY_B) {
+                encode_dflash_ingest((int)s, pending_df_row_off_[s], pending_df_cnt_[s], pending_df_pos_[s]);
+                pending_df_cnt_[s] = 0;
+            }
+        }
+        uint32_t tot_cnt = 0;
+        uint32_t* rows_p  = static_cast<uint32_t*>(s_df_ing_rows_.cpu_ptr);
+        int32_t*  slots_p = static_cast<int32_t*>(s_df_ing_slots_.cpu_ptr);
+        uint32_t* pos_p   = static_cast<uint32_t*>(s_df_ing_pos_.cpu_ptr);
+        for (uint32_t s = 0; s < num_slots_; ++s) {
+            uint32_t scnt = pending_solo_df_cnt_[s];
+            if (scnt > 0 && tot_cnt + scnt <= MAX_VERIFY_B) {
+                for (uint32_t k = 0; k < scnt; ++k) {
+                    rows_p[tot_cnt]  = (uint32_t)pending_solo_nodes_[s][k];
+                    slots_p[tot_cnt] = (int32_t)s;
+                    pos_p[tot_cnt]   = pending_solo_pos_[s] + k;
+                    ++tot_cnt;
+                }
+                pending_solo_df_cnt_[s] = 0;
+            }
+            uint32_t cnt = pending_df_cnt_[s];
+            if (cnt == 0) continue;
+            if (tot_cnt + cnt > MAX_VERIFY_B) {
+                encode_dflash_ingest((int)s, pending_df_row_off_[s], cnt, pending_df_pos_[s]);
+                pending_df_cnt_[s] = 0;
+                continue;
+            }
+            for (uint32_t k = 0; k < cnt; ++k) {
+                rows_p[tot_cnt]  = pending_df_row_off_[s] + k;
+                slots_p[tot_cnt] = (int32_t)s;
+                pos_p[tot_cnt]   = pending_df_pos_[s] + k;
+                ++tot_cnt;
+            }
+            pending_df_cnt_[s] = 0;
+        }
+        encode_dflash_ingest_gather(tot_cnt);
     }
 
     void dflash2_draft_block(int slot, int32_t anchor_tok, uint32_t start_pos) {
@@ -2263,33 +4099,29 @@ private:
                 mm_enc_barrier(ctx_);
             }
 
-            enc_q4_linear(s_df_cout_.gpu_addr, DL.q_proj, 0, s_df_q_.gpu_addr, BS, 1u);
-            enc_q4_linear(s_df_cout_.gpu_addr, DL.k_proj, 0, s_df_k_.gpu_addr, BS, 1u);
-            enc_q4_linear(s_df_cout_.gpu_addr, DL.v_proj, 0, s_df_v_.gpu_addr, BS, 1u);
+            enc_q4_linear(s_df_cout_.gpu_addr, DL.qkv_proj, 0, s_df_qkv_.gpu_addr, BS, 1u);
             mm_enc_barrier(ctx_);
-
             {
-                DFlash2HeadParams qp{BS, Qwen38Config::DF_Q_HEADS, start_pos, 0u, DF_RING, Qwen38Config::RMS_EPS, Qwen38Config::ROPE_THETA};
-                mm_enc_set_pipeline(ctx_, p_df_qk_prep_);
-                mm_argtable_set_addr(at_, 0, s_df_q_.gpu_addr); mm_argtable_set_addr(at_, 1, DL.q_norm.gpu_addr);
-                mm_argtable_set_addr(at_, 2, s_df_q_rot_.gpu_addr); mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &qp, sizeof(qp)));
-                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, Qwen38Config::DF_Q_HEADS, BS, 1, 128, 1, 1);
-
-                DFlash2HeadParams kp{BS, Qwen38Config::DF_KV_HEADS, start_pos, 0u, DF_RING, Qwen38Config::RMS_EPS, Qwen38Config::ROPE_THETA};
-                mm_enc_set_pipeline(ctx_, p_df_qk_prep_);
-                mm_argtable_set_addr(at_, 0, s_df_k_.gpu_addr); mm_argtable_set_addr(at_, 1, DL.k_norm.gpu_addr);
-                mm_argtable_set_addr(at_, 2, s_df_k_rot_.gpu_addr); mm_argtable_set_addr(at_, 3, mm_push_constants(ctx_, &kp, sizeof(kp)));
-                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, Qwen38Config::DF_KV_HEADS, BS, 1, 128, 1, 1);
+                DFlash2HeadParams qp{BS, 48u, start_pos, 0u, DF_RING, Qwen38Config::RMS_EPS, Qwen38Config::ROPE_THETA};
+                mm_enc_set_pipeline(ctx_, p_df_qkv_prep_);
+                mm_argtable_set_addr(at_, 0, s_df_qkv_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, DL.q_norm.gpu_addr);
+                mm_argtable_set_addr(at_, 2, DL.k_norm.gpu_addr);
+                mm_argtable_set_addr(at_, 3, s_df_q_rot_.gpu_addr);
+                mm_argtable_set_addr(at_, 4, s_df_k_rot_.gpu_addr);
+                mm_argtable_set_addr(at_, 5, s_df_v_.gpu_addr);
+                mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &qp, sizeof(qp)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, 48u, BS, 1, 128, 1, 1);
                 mm_enc_barrier(ctx_);
             }
             {
                 DFlash2AttnParams ap{BS, start_pos, Qwen38Config::DF_WINDOW, DF_RING, 1.0f / std::sqrt(128.0f)};
-                mm_enc_set_pipeline(ctx_, p_df_sdpa_);
+                mm_enc_set_pipeline(ctx_, p_df_sdpa_blk_);
                 mm_argtable_set_addr(at_, 0, s_df_q_rot_.gpu_addr); mm_argtable_set_addr(at_, 1, k_ring);
                 mm_argtable_set_addr(at_, 2, v_ring); mm_argtable_set_addr(at_, 3, s_df_k_rot_.gpu_addr);
                 mm_argtable_set_addr(at_, 4, s_df_v_.gpu_addr); mm_argtable_set_addr(at_, 5, s_df_aout_.gpu_addr);
                 mm_argtable_set_addr(at_, 6, mm_push_constants(ctx_, &ap, sizeof(ap)));
-                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, Qwen38Config::DF_Q_HEADS, BS, 1, 256, 1, 1);
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, Qwen38Config::DF_Q_HEADS, 1u, 1, 256, 1, 1);
                 mm_enc_barrier(ctx_);
             }
 
@@ -2423,36 +4255,31 @@ private:
                 mm_enc_barrier(ctx_);
             }
 
-            enc_q4_linear(s_df_cout_.gpu_addr, DL.q_proj, 0, s_df_q_.gpu_addr, B_tot, 1u);
-            enc_q4_linear(s_df_cout_.gpu_addr, DL.k_proj, 0, s_df_k_.gpu_addr, B_tot, 1u);
-            enc_q4_linear(s_df_cout_.gpu_addr, DL.v_proj, 0, s_df_v_.gpu_addr, B_tot, 1u);
+            enc_q4_linear(s_df_cout_.gpu_addr, DL.qkv_proj, 0, s_df_qkv_.gpu_addr, B_tot, 1u);
             mm_enc_barrier(ctx_);
-
             {
-                DFlash2HeadParams qp{B_tot, Qwen38Config::DF_Q_HEADS, 0u, 0u, DF_RING, Qwen38Config::RMS_EPS, Qwen38Config::ROPE_THETA};
-                mm_enc_set_pipeline(ctx_, p_df_qk_batch_);
-                mm_argtable_set_addr(at_, 0, s_df_q_.gpu_addr); mm_argtable_set_addr(at_, 1, DL.q_norm.gpu_addr);
-                mm_argtable_set_addr(at_, 2, s_df_pos_ids_.gpu_addr); mm_argtable_set_addr(at_, 3, s_df_q_rot_.gpu_addr);
-                mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &qp, sizeof(qp)));
-                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, Qwen38Config::DF_Q_HEADS, B_tot, 1, 128, 1, 1);
-
-                DFlash2HeadParams kp{B_tot, Qwen38Config::DF_KV_HEADS, 0u, 0u, DF_RING, Qwen38Config::RMS_EPS, Qwen38Config::ROPE_THETA};
-                mm_enc_set_pipeline(ctx_, p_df_qk_batch_);
-                mm_argtable_set_addr(at_, 0, s_df_k_.gpu_addr); mm_argtable_set_addr(at_, 1, DL.k_norm.gpu_addr);
-                mm_argtable_set_addr(at_, 2, s_df_pos_ids_.gpu_addr); mm_argtable_set_addr(at_, 3, s_df_k_rot_.gpu_addr);
-                mm_argtable_set_addr(at_, 4, mm_push_constants(ctx_, &kp, sizeof(kp)));
-                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, Qwen38Config::DF_KV_HEADS, B_tot, 1, 128, 1, 1);
+                DFlash2HeadParams qp{B_tot, 48u, 0u, 0u, DF_RING, Qwen38Config::RMS_EPS, Qwen38Config::ROPE_THETA};
+                mm_enc_set_pipeline(ctx_, p_df_qkv_batch_);
+                mm_argtable_set_addr(at_, 0, s_df_qkv_.gpu_addr);
+                mm_argtable_set_addr(at_, 1, DL.q_norm.gpu_addr);
+                mm_argtable_set_addr(at_, 2, DL.k_norm.gpu_addr);
+                mm_argtable_set_addr(at_, 3, s_df_pos_ids_.gpu_addr);
+                mm_argtable_set_addr(at_, 4, s_df_q_rot_.gpu_addr);
+                mm_argtable_set_addr(at_, 5, s_df_k_rot_.gpu_addr);
+                mm_argtable_set_addr(at_, 6, s_df_v_.gpu_addr);
+                mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &qp, sizeof(qp)));
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, 48u, B_tot, 1, 128, 1, 1);
                 mm_enc_barrier(ctx_);
             }
             {
                 DFlash2BatchAttnParams ap{B_streams, BS, Qwen38Config::DF_WINDOW, DF_RING, df_kv_stride_, 1.0f / std::sqrt(128.0f)};
-                mm_enc_set_pipeline(ctx_, p_df_sdpa_batch_);
+                mm_enc_set_pipeline(ctx_, p_df_sdpa_batch_blk_);
                 mm_argtable_set_addr(at_, 0, s_df_q_rot_.gpu_addr); mm_argtable_set_addr(at_, 1, df_k_ring_[l].gpu_addr);
                 mm_argtable_set_addr(at_, 2, df_v_ring_[l].gpu_addr); mm_argtable_set_addr(at_, 3, s_df_k_rot_.gpu_addr);
                 mm_argtable_set_addr(at_, 4, s_df_v_.gpu_addr); mm_argtable_set_addr(at_, 5, s_df_stream_slots_.gpu_addr);
                 mm_argtable_set_addr(at_, 6, s_df_ctx_ends_.gpu_addr); mm_argtable_set_addr(at_, 7, s_df_aout_.gpu_addr);
                 mm_argtable_set_addr(at_, 8, mm_push_constants(ctx_, &ap, sizeof(ap)));
-                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, Qwen38Config::DF_Q_HEADS, B_tot, 1, 256, 1, 1);
+                mm_enc_set_argtable(ctx_, at_); mm_enc_dispatch_tg(ctx_, Qwen38Config::DF_Q_HEADS, B_streams, 1, 256, 1, 1);
                 mm_enc_barrier(ctx_);
             }
 
@@ -2553,6 +4380,7 @@ private:
             if (prefix_pool_[pi].len == 0) { victim = pi; break; }
             if (prefix_pool_[pi].lru_seq < prefix_pool_[victim].lru_seq) victim = pi;
         }
+        ensure_prefix_slot_alloc(victim);
         auto& snap = prefix_pool_[victim];
         snap.tokens = slot_tokens_[slot];
         snap.len = len;
@@ -2635,6 +4463,7 @@ private:
     MMContext* ctx_ = nullptr;
     MMArgTable* at_ = nullptr;
     std::unique_ptr<MetalArena> w_arena_;
+    std::unique_ptr<MetalArena> solo_arena_;
     std::unique_ptr<MetalArena> s_arena_;
     std::unique_ptr<MetalArena> p_arena_;
     Qwen38Weights weights_;
@@ -2649,22 +4478,36 @@ private:
     uint32_t slot_df_len_[MAX_SLOTS] = {};
     int      gdn_cur_buf_[MAX_SLOTS] = {};
     uint32_t pending_gdn_commit_[MAX_SLOTS] = {};
+    uint32_t pending_tree_kv_cnt_[MAX_SLOTS] = {};
+    uint32_t pending_tree_kv_src_[MAX_SLOTS] = {};
+    uint32_t pending_tree_kv_pos_[MAX_SLOTS] = {};
     uint32_t pending_gdn_row_off_[MAX_SLOTS] = {};
     uint32_t pending_df_row_off_[MAX_SLOTS] = {};
     uint32_t pending_df_pos_[MAX_SLOTS] = {};
     uint32_t pending_df_cnt_[MAX_SLOTS] = {};
+    uint32_t pending_solo_cnt_[MAX_SLOTS] = {};
+    uint32_t pending_solo_df_cnt_[MAX_SLOTS] = {};
+    uint32_t pending_solo_pos_[MAX_SLOTS] = {};
+    uint8_t  pending_solo_nodes_[MAX_SLOTS][32] = {};
+    uint32_t ngram_cooldown_[MAX_SLOTS] = {};
     std::vector<int32_t> slot_tokens_[MAX_SLOTS];
     bool pending_snap_slot_[MAX_SLOTS] = {};
     PrefixSlot prefix_pool_[MAX_PREFIX_SLOTS];
     uint64_t prefix_lru_clock_ = 0;
 
     bool dflash_enabled_ = true;
+    int  draft_mode_ = 3; // 0=none, 1=dflash2, 2=solospec, 3=auto
+    bool solo_q4_draft_ = true;
+    bool solo_trace_ = false;
+    bool ngram_enabled_ = true;
     bool use_q4_draft_head_ = true;
     bool use_bayes_pruner_ = true;
     float dflash_tau_ = 0.0f;
     // Move 37 R3: Online self-calibrating verify latency table (ms) for B=1..8 + Tree BR=2/4!
     uint32_t max_tree_br_ = 4u;
     uint32_t split_k_ = 4u;
+    bool use_gdn_wy_ = true;
+    int prefill_mode_ = 2;
     float t_verify_ema_[9] = {0.0f, 51.7f, 51.5f, 51.6f, 53.2f, 55.0f, 57.1f, 57.6f, 58.0f};
     float t_ver_2_ema_ = 61.8f;
     float t_ver_4_ema_ = 74.9f;
@@ -2747,6 +4590,25 @@ private:
     MMPipeline* p_df_qk_batch_ = nullptr;
     MMPipeline* p_df_sdpa_batch_ = nullptr;
     MMPipeline* p_df_gather_pred_ = nullptr;
+    MMPipeline* p_q4_bn32_m8_ = nullptr, *p_q4_bn32_m16_ = nullptr, *p_q4_bn32_m32_ = nullptr;
+    MMPipeline* p_q4_bn32_sk_m8_ = nullptr, *p_q4_bn32_sk_m16_ = nullptr, *p_q4_bn32_sk_m32_ = nullptr;
+    MMPipeline* p_df_qkv_prep_ = nullptr, *p_df_qkv_batch_ = nullptr;
+    MMPipeline* p_df_sdpa_blk_ = nullptr, *p_df_sdpa_batch_blk_ = nullptr;
+    MMPipeline* p_gdn_wy_prep_ = nullptr, *p_gdn_wy_scan_ = nullptr;
+    MMPipeline* p_mlx8_64x64_db_ = nullptr, *p_mlx8_128x64_sb_ = nullptr;
+    MMPipeline* p_quant_i8_ = nullptr, *p_mlx8_i8_64_ = nullptr, *p_mlx8_i8_128_ = nullptr;
+    MMPipeline* p_quant_q4_ = nullptr, *p_bf16_m32_solo_ = nullptr, *p_solo_rms1e5_ = nullptr, *p_solo_vocab_post_ = nullptr;
+    MMPipeline* p_fa_prep_solo_ = nullptr, *p_fa_dec_solo_ = nullptr, *p_fa_commit_path_ = nullptr;
+    MMPipeline* p_gdn_conv_solo_ = nullptr, *p_gdn_rec_solo_ = nullptr, *p_gdn_conv_commit_path_ = nullptr, *p_gdn_ssm_commit_path_ = nullptr;
+    MMPipeline* p_solo_topk1_ = nullptr, *p_solo_topk2_ = nullptr, *p_lt_ln_mw_ = nullptr, *p_lt_scores_ = nullptr;
+    MMPipeline* p_quant_i8_g32_ = nullptr, *p_q4_i8_m32_ = nullptr, *p_q4_i8_sk_m32_ = nullptr;
+    MMPipeline* p_lora_a_sk_ = nullptr, *p_gdn_rec_solodraft_4dv_ = nullptr, *p_rms_norm_i8g32_ = nullptr;
+    MMPipeline* p_q4_i8_bk128_m32_ = nullptr, *p_q4_i8_bk128_sk_m32_ = nullptr, *p_mlx8_bn64_sk_m32_ = nullptr;
+    MMPipeline* p_q4_i8_bk64_db_m32_ = nullptr, *p_q4_i8_bk64_db_sk_m32_ = nullptr;
+
+    Slice s_solo_k_[Qwen38Config::NUM_FA_LAYERS], s_solo_v_[Qwen38Config::NUM_FA_LAYERS];
+    Slice s_solo_lora_tmp_, s_solo_topk_pv_, s_solo_topk_pi_, s_solo_topk_pmax_, s_solo_topk_psum_;
+    Slice s_solo_ids_, s_solo_lp_, s_solo_none0_, s_lt_norm_, s_lt_raw_, s_lt_hp_, s_lt_mhm_, s_lt_scores_;
 
     Slice fa_k_cache_[Qwen38Config::NUM_FA_LAYERS], fa_v_cache_[Qwen38Config::NUM_FA_LAYERS];
     Slice s_tree_k_[Qwen38Config::NUM_FA_LAYERS], s_tree_v_[Qwen38Config::NUM_FA_LAYERS];
@@ -2765,7 +4627,7 @@ private:
     Slice s_df_cap_h_[5];
     Slice s_df_concat_, s_df_ctx_proj_, s_df_ctx_norm_, s_df_ctx_kv_;
     Slice s_df_res_, s_df_norm_, s_df_cproj_, s_df_cout_, s_df_branch_;
-    Slice s_df_q_, s_df_q_rot_, s_df_k_, s_df_k_rot_, s_df_v_, s_df_aout_, s_df_mlp_;
+    Slice s_df_qkv_, s_df_q_, s_df_q_rot_, s_df_k_, s_df_k_rot_, s_df_v_, s_df_aout_, s_df_mlp_;
     Slice s_df_pred_h_, s_df_pos_ids_, s_df_stream_slots_, s_df_ctx_ends_;
     Slice s_df_ing_rows_, s_df_ing_slots_, s_df_ing_pos_;
     Slice s_df_logits_, s_df_topk_val_, s_df_topk_id_, s_df_topk_pv_, s_df_topk_pi_, s_df_sel_h_;

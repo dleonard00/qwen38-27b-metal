@@ -30,11 +30,14 @@ TOK_THINK_CLOSE = 248069
 
 class Qwen38MetalLib:
     def __init__(self, dylib_path: str, model_dir: str, metallib_path: str,
-                 dflash_dir: str = "", max_ctx: int = 32768):
+                 dflash_dir: str = "", solospec_dir: str = "", max_ctx: int = 32768):
         self.lib = ctypes.CDLL(dylib_path)
 
-        self.lib.qwen38_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
-        self.lib.qwen38_create.restype = ctypes.c_void_p
+        self.lib.qwen38_set_qos_interactive.argtypes = []
+        self.lib.qwen38_set_qos_interactive.restype = None
+
+        self.lib.qwen38_create_v2.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        self.lib.qwen38_create_v2.restype = ctypes.c_void_p
 
         self.lib.qwen38_destroy.argtypes = [ctypes.c_void_p]
         self.lib.qwen38_destroy.restype = None
@@ -73,14 +76,15 @@ class Qwen38MetalLib:
         ]
         self.lib.qwen38_get_dflash_stats.restype = None
 
-        self.handle = self.lib.qwen38_create(
+        self.handle = self.lib.qwen38_create_v2(
             model_dir.encode("utf-8"),
             metallib_path.encode("utf-8"),
             dflash_dir.encode("utf-8"),
+            solospec_dir.encode("utf-8"),
             ctypes.c_uint32(max_ctx),
         )
         if not self.handle:
-            raise RuntimeError("qwen38_create failed!")
+            raise RuntimeError("qwen38_create_v2 failed!")
 
     def stats(self) -> Dict[str, Any]:
         c, p, a, e = ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0)
@@ -198,8 +202,10 @@ class Scheduler:
                 self._finish_req(req, active)
 
     def _run_loop(self):
+        # Pin Metal scheduler & CPU verify thread to M5 Ultra P-cores (QOS_CLASS_USER_INTERACTIVE)!
+        self.engine.lib.qwen38_set_qos_interactive()
         active: Dict[int, ActiveReq] = {}
-        out_c1 = (ctypes.c_int32 * 8)()
+        out_c1 = (ctypes.c_int32 * 32)()
         cnt_c1 = ctypes.c_int32(0)
         slot_arr = (ctypes.c_int32 * self.MAX_SLOTS)()
         out_batch = (ctypes.c_int32 * (self.MAX_SLOTS * 8))()
@@ -286,13 +292,14 @@ class IncrementalThinkDecoder:
 
 
 def create_app(model_dir: str, dylib_path: str, metallib_path: str,
-               dflash_dir: str, max_ctx: int, model_name: str) -> FastAPI:
+               dflash_dir: str, solospec_dir: str, max_ctx: int, model_name: str) -> FastAPI:
     state: Dict[str, Any] = {}
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
         tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
-        eng = Qwen38MetalLib(dylib_path, model_dir, metallib_path, dflash_dir=dflash_dir, max_ctx=max_ctx)
+        eng = Qwen38MetalLib(dylib_path, model_dir, metallib_path,
+                             dflash_dir=dflash_dir, solospec_dir=solospec_dir, max_ctx=max_ctx)
         sched = Scheduler(eng, model_name)
         state["tok"] = tok
         state["eng"] = eng
@@ -551,26 +558,36 @@ def main():
         or os.environ.get("DRAFT_DIR")
         or os.path.expanduser("~/models/incoai/Qwen3.8-27B-DFlash2")
     )
+    default_solospec_dir = (
+        os.environ.get("QWEN38_SOLOSPEC_DIR")
+        or os.path.expanduser("~/apps/ai/models/nvidia/Qwen3.8-27B-SoloSpec")
+    )
     p = argparse.ArgumentParser(
-        description="Bare-metal C++20 / Metal 4.1 + NAX server for ddalcu/Qwen3.8-27B-MLX-Serve-8bit + DFlash2."
+        description="Bare-metal C++20 / Metal 4.1 + NAX server for ddalcu/Qwen3.8-27B-MLX-Serve-8bit + SoloSpec / DFlash2."
     )
     p.add_argument("--host", default=os.environ.get("QWEN38_HOST", os.environ.get("HOST", "0.0.0.0")), help="Bind host (default: 0.0.0.0, env: HOST or QWEN38_HOST)")
     p.add_argument("--port", type=int, default=int(os.environ.get("QWEN38_PORT", os.environ.get("PORT", "8111"))), help="Bind port (default: 8111, env: PORT or QWEN38_PORT)")
     p.add_argument("--model-dir", default=default_model_dir, help="Path to target model weights (env: MODEL_DIR or QWEN38_MODEL_DIR)")
     p.add_argument("--dflash-dir", default=default_dflash_dir, help="Path to DFlash2 drafter weights; empty string disables DFlash2 (env: DRAFT_DIR or QWEN38_DFLASH_DIR)")
+    p.add_argument("--solospec-dir", default=default_solospec_dir, help="Path to SoloSpec adapter+LiteTree weights; empty string disables SoloSpec (env: QWEN38_SOLOSPEC_DIR)")
+    p.add_argument("--draft-mode", default=os.environ.get("QWEN38_DRAFT_MODE", "auto"), choices=["auto", "solospec", "dflash2", "none"], help="Draft mode: auto (SoloSpec+N-gram c1 / DFlash2 c2..c4), solospec, dflash2, none")
     p.add_argument("--max-ctx", type=int, default=int(os.environ.get("QWEN38_MAX_CTX", os.environ.get("MAX_CTX", "32768"))), help="Max context length per slot (default: 32768, env: MAX_CTX or QWEN38_MAX_CTX)")
     p.add_argument("--model-name", default=os.environ.get("QWEN38_MODEL_NAME", "qwen3.8-27b"), help="Reported OpenAI/Anthropic model ID (default: qwen3.8-27b)")
     args = p.parse_args()
+    os.environ["QWEN38_DRAFT_MODE"] = args.draft_mode
 
     here = Path(__file__).resolve().parent
     mlib = here / "build" / "qwen38.metallib"
     metal_src = here / "metal" / "kernels_qwen38.metal"
     shader_path = str(mlib) if mlib.exists() else str(metal_src)
+    solo_dir = args.solospec_dir if (args.solospec_dir and Path(args.solospec_dir).is_dir() and args.draft_mode in ("auto", "solospec")) else ""
+    df_dir = args.dflash_dir if (args.dflash_dir and Path(args.dflash_dir).is_dir() and args.draft_mode in ("auto", "dflash2")) else ""
     app = create_app(
         model_dir=args.model_dir,
         dylib_path=str(here / "build" / "libqwen38_metal.dylib"),
         metallib_path=shader_path,
-        dflash_dir=args.dflash_dir,
+        dflash_dir=df_dir,
+        solospec_dir=solo_dir,
         max_ctx=args.max_ctx,
         model_name=args.model_name,
     )

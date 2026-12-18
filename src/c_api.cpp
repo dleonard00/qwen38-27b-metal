@@ -15,6 +15,10 @@ struct SlotRuntime {
     float temp = 0.0f;
     int32_t top_k = 0;
     float top_p = 1.0f;
+    bool in_think = false;
+    bool solo_active = false;
+    uint32_t df_full_streak = 0;
+    float solo_emit_ema = 10.0f;
 };
 
 struct Qwen38Handle {
@@ -26,14 +30,24 @@ struct Qwen38Handle {
 
 extern "C" {
 
-void* qwen38_create(const char* model_dir, const char* metallib_path, const char* dflash_dir, uint32_t max_ctx) {
+void qwen38_set_qos_interactive(void) {
+    mm_set_qos_interactive();
+}
+
+void* qwen38_create_v2(const char* model_dir, const char* metallib_path,
+                       const char* dflash_dir, const char* solospec_dir, uint32_t max_ctx) {
     auto* h = new Qwen38Handle();
     std::string df = (dflash_dir && dflash_dir[0]) ? std::string(dflash_dir) : std::string();
-    if (!h->eng.init(model_dir, metallib_path, df, max_ctx, qwen38::Qwen38Engine::MAX_SLOTS)) {
+    std::string ss = (solospec_dir && solospec_dir[0]) ? std::string(solospec_dir) : std::string();
+    if (!h->eng.init(model_dir, metallib_path, df, max_ctx, qwen38::Qwen38Engine::MAX_SLOTS, ss)) {
         delete h;
         return nullptr;
     }
     return h;
+}
+
+void* qwen38_create(const char* model_dir, const char* metallib_path, const char* dflash_dir, uint32_t max_ctx) {
+    return qwen38_create_v2(model_dir, metallib_path, dflash_dir, "", max_ctx);
 }
 
 void qwen38_destroy(void* handle) {
@@ -54,6 +68,12 @@ int32_t qwen38_slot_prefill(
     auto& r = h->rt[slot];
     r.active = true; r.temp = temp; r.top_k = top_k; r.top_p = top_p;
     r.rng = seed ? seed : (0x9E3779B97F4A7C15ull ^ (uint64_t)prompt_len);
+    r.in_think = false;
+    for (uint32_t i = (prompt_len > 8u ? prompt_len - 8u : 0u); i < prompt_len; ++i) {
+        if (prompt_ids[i] == 248068) r.in_think = true;
+        else if (prompt_ids[i] == 248069) r.in_think = false;
+    }
+    r.solo_active = false; r.df_full_streak = 0; r.solo_emit_ema = 10.0f;
 
     std::vector<int32_t> prompt(prompt_ids, prompt_ids + prompt_len);
     uint32_t cached = 0;
@@ -61,6 +81,8 @@ int32_t qwen38_slot_prefill(
     int32_t first_tok = h->eng.prefill_slot_cached(
         slot, prompt, h->eng.dflash_enabled(), temp, top_k, top_p, r.rng, &cached, &pms
     );
+    if (first_tok == 248068) r.in_think = true;
+    else if (first_tok == 248069) r.in_think = false;
     r.cur_tok = first_tok;
     if (cached_tokens_out) *cached_tokens_out = cached;
     if (prefill_ms_out) *prefill_ms_out = pms;
@@ -90,10 +112,64 @@ int32_t qwen38_step_c1(void* handle, int32_t slot, int32_t rem_tokens,
     uint32_t room = (eng.seq_len(slot) + 1u < eng.max_ctx()) ? (eng.max_ctx() - eng.seq_len(slot) - 1u) : 0u;
     if (room == 0u) return -3;
 
-    if (eng.dflash_enabled() && rem_tokens >= 2 && room >= 10u) {
+    // 1. Zero-Cost Prompt-Lookup N-Gram Hybrid (0.00ms draft on file edits/refactors; 100% lossless!)
+    if ((eng.solospec_enabled() || eng.dflash_enabled()) && eng.ngram_enabled() && rem_tokens >= 6 && room >= 34u) {
+        std::vector<int32_t> em;
+        em.reserve(32);
+        int32_t bonus = 0;
+        if (eng.ngram_try_step_slot(slot, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em, bonus)) {
+            int cnt = std::min<int>((int)em.size(), rem_tokens);
+            for (int i = 0; i < cnt; ++i) emitted_out[i] = em[i];
+            *emitted_cnt_out = cnt;
+            r.cur_tok = bonus;
+            return 0;
+        }
+    }
+
+    // 2. Move 37 Threshold-Triggered DFlash2 <-> SoloSpec Escalation + <think> Auto-Routing (--draft-mode auto)
+    // DFlash2 (3.5ms draft + 39.6ms verify) leads standard code/JSON/SQL/prose;
+    // SoloSpec (26.5ms Q4 draft + 32-node LiteTree) takes over on <think> CoT and saturated DFlash2 streaks (2x n_commit>=7)!
+    bool can_solo = eng.solospec_enabled() && rem_tokens >= 2 && room >= 34u;
+    bool can_df   = eng.dflash_enabled()   && rem_tokens >= 2 && room >= 10u;
+    bool pick_solo = can_solo && (!can_df || r.in_think || r.solo_active);
+
+    if (pick_solo) {
+        std::vector<int32_t> em;
+        em.reserve(32);
+        int32_t bonus = eng.solospec_step_slot(slot, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em);
+        for (int32_t t : em) {
+            if (t == 248068) r.in_think = true;
+            else if (t == 248069) r.in_think = false;
+        }
+        r.solo_emit_ema = 0.60f * r.solo_emit_ema + 0.40f * (float)em.size();
+        if (!r.in_think && (em.size() <= 6u || r.solo_emit_ema < 8.5f)) {
+            r.solo_active = false;
+            r.df_full_streak = 0u;
+        }
+        int cnt = std::min<int>((int)em.size(), rem_tokens);
+        for (int i = 0; i < cnt; ++i) emitted_out[i] = em[i];
+        *emitted_cnt_out = cnt;
+        r.cur_tok = bonus;
+        return 0;
+    }
+
+    // 3. DFlash2 (4-Branch Adaptive Tree)
+    if (can_df) {
         std::vector<int32_t> em;
         em.reserve(8);
         int32_t bonus = eng.dflash2_step_slot(slot, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em);
+        for (int32_t t : em) {
+            if (t == 248068) r.in_think = true;
+            else if (t == 248069) r.in_think = false;
+        }
+        if (em.size() >= 7u) {
+            if (++r.df_full_streak >= 2u && can_solo) {
+                r.solo_active = true;
+                r.solo_emit_ema = 10.0f;
+            }
+        } else {
+            r.df_full_streak = 0u;
+        }
         int cnt = std::min<int>((int)em.size(), rem_tokens);
         for (int i = 0; i < cnt; ++i) emitted_out[i] = em[i];
         *emitted_cnt_out = cnt;
@@ -134,6 +210,7 @@ int32_t qwen38_step_batch(void* handle, const int32_t* slot_ids, int32_t B,
         uint32_t slen = eng.seq_len(s);
         if (slen + 1u >= eng.max_ctx()) return -3;
         if (slen + 10u >= eng.max_ctx()) all_df_room = false;
+        if (eng.df_len(s) != slen) all_df_room = false;
         anchors[i] = h->rt[s].cur_tok;
         temps[i]   = h->rt[s].temp;
         top_ks[i]  = h->rt[s].top_k;

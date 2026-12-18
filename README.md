@@ -1,26 +1,28 @@
 # qwen38-27b-metal
 
-Bare-metal **C++20 / Metal 4.1 (`MTL4CommandBuffer` + Hardware NAX)** inference engine and OpenAI/Anthropic-compatible HTTP server for **[`ddalcu/Qwen3.8-27B-MLX-Serve-8bit`](https://huggingface.co/ddalcu/Qwen3.8-27B-MLX-Serve-8bit)** (native MLX 8-bit `g=64` hybrid Gated DeltaNet + Full Attention 27B model) paired with **[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)** speculative decoding (Q4_0 NAX + Unified Bayes 4-Branch Adaptive Speculative Tree + Zero-KV-Copy GPU Tree Verify + Batched `c2..c4` verification) on Apple Silicon.
+Bare-metal **C++20 / Metal 4.1 (`MTL4CommandBuffer` + Hardware INT8/BF16 NAX)** inference engine and OpenAI/Anthropic-compatible HTTP server for **[`ddalcu/Qwen3.8-27B-MLX-Serve-8bit`](https://huggingface.co/ddalcu/Qwen3.8-27B-MLX-Serve-8bit)** (native MLX 8-bit `g=64` hybrid Gated DeltaNet + Full Attention 27B model) with **tri-mode 100% lossless speculative decoding**: **[`nvidia/Qwen3.8-27B-SoloSpec`](https://huggingface.co/nvidia/Qwen3.8-27B-SoloSpec)** (`101M` rank-128 LoRA self-drafter + LiteTree + Q4_0 INT8 NAX turbo draft), **[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)** (4-Branch Adaptive Speculative Tree + batched `c2..c4`), and **zero-cost prompt-lookup N-Gram hybrid drafting** on Apple Silicon.
 
-**100% Mathematically Lossless:** Exact MLX8 target verification (`6/6` c1 & `4/4` c4 greedy parity on M5 Max; `5/6` bit-exact / `6/6` prefix-572 exact on M5 Ultra Split-K=6) with calibrated Simpson `T>0` Leviathan/Chen rejection sampling.
+**100% Mathematically Lossless:** Exact untouched MLX 8-bit target verification + BF16 KV cache (`128/128` bit-exact SoloSpec parity on `qwen38-test --solospec`, `6/6` c1 + `384/384` `file_edit` bit-exact parity vs pure `B=1` AR on `auto` `4-gram`, exact Leviathan-Chen `T>0` rejection sampling).
 
-### Headline Verified Results (Move 37 R3 — Apple M5 Ultra 512 GB & Apple M5 Max 128 GB)
+### Headline Verified Results (Prompt 4 Winner — Apple M5 Ultra 512 GB & Apple M5 Max 128 GB)
 
-#### Apple M5 Ultra Mac Studio (512 GB, 80-core, `990.7 GB/s`, auto `QWEN38_SPLIT_K=6`, `BR<=4`)
+#### Apple M5 Ultra Mac Studio (512 GB, 80-core, `990.7 GB/s`, auto per-batch `SK=6/4`, `BR<=4`, `draft-mode=auto`)
 
-| Metric | Control 0 (`mlx 0.32.5`) | Move 37 R1 | Move 37 R2 | **Move 37 R3 Winner** | Gain vs C0 |
+| Metric | Control 0 (`mlx 0.32.5`) | Move 37 R3 | **Prompt 4 Winner (`auto`)** | **SoloSpec Mode (`--draft-mode solospec`)** | Gain vs C0 / R3 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **Cold Startup (`start.sh`)** | `1.57 s` (load) | — | `5.10 s` | **`3.59 s`** | **`-29.6%` vs R2** |
-| **Memory RSS / Swap Delta** | — | `35.26 GiB` | `35.29 GiB` / `0 MB` | **`32.95 GiB` cold (`33.61 GiB` end) / `0.0 MB`** | **`-1.68 GiB` vs R2** |
-| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `25.62 tok/s` | `122.10` med / `142.81` peak | `110.20` med / `137.62` peak | **`131.88 tok/s` med / `153.65 tok/s` peak** | **`5.15×` vs C0** (`153.7` code, `147.8` JSON) |
-| **`c1 T=0.6` (Lossless Spec)** | — | `115.42 tok/s` med | `98.03 tok/s` mean | **`122.66 tok/s` med** (`154.1` code, `149.2` JSON) | **`4.79×` vs C0** |
-| **Thinking Mode (`T=0.0` / `T=0.6`)** | — | — | `114.03 tok/s` | **`118.54` / `125.39 tok/s`** | Exact reasoning blocks |
-| **`c4` Concurrent (`T=0.0`, 4 streams)** | — | `169.99` e2e / `246.32` sum | `164.96` e2e / `236.98` sum | **`222.79 tok/s` agg e2e / `390.86 tok/s` sum** | **`8.70×` vs C0 c1** (`+35.1%` vs R2) |
-| **`c4` Concurrent (`T=0.6`, 4 streams)** | — | — | — | **`204.69 tok/s` agg e2e / `352.69 tok/s` sum** | Batched `c2..c4` DFlash2 |
-| **`4K` Cold Prefill (`4,101` tok)** | `2,086.2 tok/s` | `1,692.1 tok/s` | `1,771.9 tok/s` | **`1,815.4 tok/s`** (`2.26 s` TTFT, needle PASS) | **+7.3% vs R1** |
-| **`4K` Warm Prefix Cache TTFT** | — | `225.6 ms` | `2,275.5 ms` | **`167.5 ms`** (`3,968/4,096` cached, **`13.5×`** cold) | Lazy GPU prefix pool |
-| **`16K` Cold / Warm Prefix Cache (`16.3K` tok)** | — | — | `1,702.0` / `9,560.7 ms` | **`1,775.8 tok/s`** / **`242.3 ms`** (`16,128` cached, **`37.8×`** cold) | **`3/3` Needle PASS** |
-| **Anthropic `/v1/messages` (Sync & SSE)** | — | — | Sync only | **`2/2 PASS`** (Sync + SSE) | Full SSE streaming |
+| **Cold Startup (`start.sh`)** | `1.57 s` (load) | `3.59 s` | **`4.28 s`** (`3.00s` engine ready) | `4.10 s` | Includes SoloSpec Q4 + LiteTree GPU init (`96 ms`) |
+| **Memory RSS / Swap Delta** | — | `33.61 GiB` / `0.0 MB` | **`33.08 GiB` / `0.0 MB`** | `33.07 GiB` / `0.0 MB` | **`-0.53 GiB` vs R3**, `0.0 MB` swap |
+| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `25.62 tok/s` | `131.88` med / `153.65` peak | **`131.28` med / `167.26` peak** (`132.72` `6/6` AR-exact w/ 4-gram) | `127.35` med / `158.27` peak | **`5.12–5.18×` vs C0**, **`+8.9%` peak** (`167.3` JSON, `144.6` math, `140.8` code) |
+| **`file_edit` Refactor (N-Gram Hybrid, 384 tok)** | — | `167.80 tok/s` (DFlash2) | **`385.64 tok/s`** (`ar_exact=True`) | **`405.01 tok/s`** (`ar_exact=True`) | **`2.30–2.41×` vs DFlash2**, **`2.06–2.17×` vs `@Cut_Code` (`187`)** |
+| **`c1 T=0.6` (Lossless Spec)** | — | `122.66 tok/s` med | **`131.38 tok/s` med** (`164.7` JSON, `141.0` math) | `121.59 tok/s` med | **`5.13×` vs C0**, **`+7.1%` vs R3** |
+| **Thinking Mode (`T=0.0` CoT)** | — | `118.54 tok/s` | **`138.06 tok/s`** (`PASS`) | **`160.45 tok/s`** (`PASS`) | **`+16.5%` (`auto`) / `+35.4%` (`solospec`) vs R3** |
+| **`c4` Concurrent (`T=0.0`, 4 streams)** | — | `222.79` agg / `390.86` sum | **`220.45` agg / `378.87` sum** | `214.94` agg | **`8.60×` vs C0 c1** (`c4` DFlash2 `BR=4`) |
+| **`c4` Concurrent (`T=0.6`, 4 streams)** | — | `204.69` agg / `352.69` sum | **`214.87` agg / `365.20` sum** (`236.11` in `dflash2` SK=4) | `218.35` agg | **`+5.0%` (`auto`) / `+15.4%` (`dflash2`) vs R3** |
+| **`4K` Cold Prefill (`4,132` tok)** | `2,086.2 tok/s` | `1,815.4 tok/s` | **`2,369.4 tok/s`** (`1.744 s` TTFT, needle PASS) | `2,365.2 tok/s` | **`+13.6%` OVER MLX C0**, **`+30.5%` vs R3** |
+| **`4K` Warm Prefix Cache TTFT** | — | `167.5 ms` | **`140.0 ms`** (`4,032/4,128` cached, **`12.5×`** cold) | `139.5 ms` | **`-16.4%` vs R3** |
+| **`16K` Cold Prefill (`16.1K` tok)** | — | `1,775.8 tok/s` | **`2,273.4 tok/s` med** (`3/3` Needle PASS) | `2,266.4 tok/s` (`3/3` PASS) | **`+28.0%` vs R3**, **`3/3` 16K Needle PASS** |
+| **`16K` Warm Prefix Cache TTFT** | — | `242.3 ms` | **`234.5 ms`** (`16,000/16,136` cached, **`30.3×`** cold) | `235.3 ms` | **`-3.2%` vs R3** |
+| **OpenAI NS & Anthropic `/v1/messages` (Sync+SSE)** | — | `2/2 PASS` | **`3/3 PASS`** (OAI NS + Anthropic Sync & SSE) | `3/3 PASS` | Full streaming & thinking blocks |
 
 #### Apple M5 Max MacBook Pro (128 GB, 40-core, `~554 GB/s`, auto `QWEN38_SPLIT_K=4`, `BR<=4`)
 
@@ -50,19 +52,29 @@ Bare-metal **C++20 / Metal 4.1 (`MTL4CommandBuffer` + Hardware NAX)** inference 
 Download both the MLX 8-bit target checkpoint and the Qwen3.8-27B DFlash2 speculative drafter using `hf`:
 
 - **Target Model (MLX 8-bit):** [`ddalcu/Qwen3.8-27B-MLX-Serve-8bit`](https://huggingface.co/ddalcu/Qwen3.8-27B-MLX-Serve-8bit) (`~29 GiB`)
+- **Speculative Self-Drafter (SoloSpec, `101M`):** [`nvidia/Qwen3.8-27B-SoloSpec`](https://huggingface.co/nvidia/Qwen3.8-27B-SoloSpec) (`~402 MB` rank-128 LoRA + LiteTree head)
 - **Speculative Drafter (DFlash2):** [`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) (`~2.4 GiB`, quantized to Q4_0 on load)
 
 ```bash
 hf download ddalcu/Qwen3.8-27B-MLX-Serve-8bit \
-  --local-dir "$HOME/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit"
+  --local-dir "$HOME/apps/ai/models/mlx-serve/ddalcu/Qwen3.8-27B-MLX-Serve-8bit"
+
+hf download nvidia/Qwen3.8-27B-SoloSpec \
+  --local-dir "$HOME/apps/ai/models/nvidia/Qwen3.8-27B-SoloSpec"
 
 hf download incoai/Qwen3.8-27B-DFlash2 \
-  --local-dir "$HOME/models/incoai/Qwen3.8-27B-DFlash2"
+  --local-dir "$HOME/apps/ai/models/incoai/Qwen3.8-27B-DFlash2"
 ```
 
 ---
 
 ## What Changes Were Made & Metrics Optimized
+
+### Prompt 4 Breakthroughs (SoloSpec + INT8 NAX Prefill + Chunked WY NAX GDN + N-Gram Hybrid)
+- **Hardware INT8 NAX MLX8 Prefill (`gemm_mlx8_int8_nax_128x64` / `64x64`, `16×64×32` register-`ct_a` + exact per-64-group bias correction) + Chunked `32×128` WY NAX Gated DeltaNet Prefill:** Closed and **reversed** the `+15%` prefill gap vs stock `mlx 0.32.5` (`2,086.2 tok/s`), smashing **`2,369.4 tok/s`** at 4K (**`+13.6%` over MLX C0**, **`+30.5%` over R3**) and **`2,273.4 tok/s`** at 16K (**`+28.0%` over R3**, `3/3` Needle PASS).
+- **Exact SoloSpec (`nvidia/Qwen3.8-27B-SoloSpec`, `101M` Self-Drafter + LiteTree + Q4_0 INT8 NAX Draft Turbo):** Ported NVIDIA's rank-128 LoRA (all 64L `o_proj`/`out_proj`) + LiteTree 32-node tree scorer + GPU vocab projection (`15 ms`) + Heavy-Light DFS 2-`dv`/SG FP32 Tree GDN (`0` DRAM spills, 100% bit-exact) + `10 KB` double-buffered `BK=64` Q4_0 INT8 NAX draft turbo (`46.2 ms -> 26.54 ms`, `-42.6%`) with **100% untouched MLX8 target verification** (`128/128` bit-exact AR parity, up to `18` tokens/verify, **`160.45 tok/s`** Thinking mode).
+- **Zero-Cost Prompt-Lookup 5-Gram Hybrid Drafting (`QWEN38_NGRAM=1`):** `0.00 ms` draft cost with exact MLX8 verification, hitting **`385.64 tok/s`** (`auto`) / **`405.01 tok/s`** (`solospec`, `ar_exact=True`) on file-edit / refactoring workloads (`2.30–2.41×` faster than DFlash2).
+- **Move 37 Threshold-Triggered `N-Gram + DFlash2 ↔ SoloSpec` Escalation + Per-Batch Split-K (`SK=6` for `B<=16`, `SK<=4` for `B=17..32` & Q4) + P-Core QoS (`QOS_CLASS_USER_INTERACTIVE`) & `5 ms` Adaptive Spin:** Auto-routes `<think>` CoT and saturated `2× (n_commit >= 7)` DFlash2 streaks to SoloSpec while keeping DFlash2's 5-tap KV ring synced, delivering **`131.28–132.72 med / 167.26 peak`** `c1 T=0`, **`131.38 tok/s`** `c1 T=0.6` (`+7.1%` vs R3), and **`140.0 ms` 4K / `234.5 ms` 16K** warm cache TTFT at **`33.08 GiB` RSS (`0.0 MB` swap)**.
 
 ### Move 37 R1 → R2 → R3 Breakthroughs
 - **Coalesced 128B-Burst Split-K NAX (`BN=32 M=6..16`, `BN=16` double-buffered `M=17..32`, `m32_8sg/m32` for `B=33..191`) + Fused `splitk_reduce_gu_silu`:** Hardware-auto-tuned (`QWEN38_SPLIT_K=6` on 80-core M5 Ultra, `4` on 40-core M5 Max), saturating DRAM bandwidth across `B=6..32` verification batches and boosting `c1 T=0` by `+35.2%` on M5 Max (`62.0 -> 83.8 tok/s`, peak `107.1`) and `+19.7%` on M5 Ultra (`110.2 -> 131.9 tok/s`, peak `153.7`).
@@ -118,8 +130,10 @@ uv sync
 
 | Flag | Default | Env Var | Description |
 | --- | --- | --- | --- |
-| `--model-dir` | `$HOME/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit` | `MODEL_DIR` / `QWEN38_MODEL_DIR` | Path to MLX 8-bit target model weights |
-| `--dflash-dir` | `$HOME/models/incoai/Qwen3.8-27B-DFlash2` | `DRAFT_DIR` / `QWEN38_DFLASH_DIR` | Path to DFlash2 drafter weights (empty disables DFlash2) |
+| `--model-dir` | `$HOME/apps/ai/models/mlx-serve/ddalcu/Qwen3.8-27B-MLX-Serve-8bit` | `MODEL_DIR` / `QWEN38_MODEL_DIR` | Path to MLX 8-bit target model weights |
+| `--dflash-dir` | `$HOME/apps/ai/models/incoai/Qwen3.8-27B-DFlash2` | `DRAFT_DIR` / `QWEN38_DFLASH_DIR` | Path to DFlash2 drafter weights (empty disables DFlash2) |
+| `--solospec-dir` | `$HOME/apps/ai/models/nvidia/Qwen3.8-27B-SoloSpec` | `QWEN38_SOLOSPEC_DIR` | Path to SoloSpec `101M` LoRA + LiteTree drafter weights |
+| `--draft-mode` | `auto` | `QWEN38_DRAFT_MODE` | Speculative mode: `auto` (N-Gram + DFlash2↔SoloSpec escalation), `solospec`, `dflash2`, or `none` (pure AR) |
 | `--host` | `0.0.0.0` | `HOST` / `QWEN38_HOST` | HTTP bind host |
 | `--port` | `8111` | `PORT` / `QWEN38_PORT` | HTTP bind port |
 | `--max-ctx` | `32768` | `MAX_CTX` / `QWEN38_MAX_CTX` | Maximum context length per slot |
@@ -129,12 +143,18 @@ uv sync
 
 | Env Var | Default | Description |
 | --- | --- | --- |
-| `QWEN38_SPLIT_K` | auto (`6` on ≥60 cores, `4` on <60 cores) | Split-K factor (`1..8`) for MLX8 NAX projections |
-| `QWEN38_MAX_TREE_BR` | `4` | Max speculative tree branches (`1`, `2`, or `4`) |
+| `QWEN38_DRAFT_MODE` | `auto` | `auto` (N-Gram + DFlash2↔SoloSpec), `solospec`, `dflash2`, or `none` |
+| `QWEN38_SOLOSPEC_Q4_DRAFT` | `1` | Quantize SoloSpec draft-only weights to Q4_0 INT8 NAX on GPU at startup (target verify stays 100% MLX8) |
+| `QWEN38_NGRAM` | `1` | Enable zero-cost prompt-lookup 5-gram hybrid drafting (`0.00 ms` draft, exact MLX8 verify) |
+| `QWEN38_PREFILL_MODE` | `2` | `2` = Hardware INT8 NAX MLX8 prefill (`2,369 tok/s` 4K), `1` = zero-`smA` BF16, `0` = dequant fallback |
+| `QWEN38_GDN_WY` | `1` | Enable Chunked `32×128` WY NAX Gated DeltaNet prefill |
+| `QWEN38_SPIN_MS` | `5` | Adaptive P-core spin-wait window (ms) before blocking on GPU completion (`QOS_CLASS_USER_INTERACTIVE`) |
+| `QWEN38_SPLIT_K` | auto (`6` on ≥60 cores, `4` on <60 cores) | Split-K factor (`1..8`); `B<=16` uses `SK`, `B=17..32` & Q4 auto-cap at `min(SK, 4)` |
+| `QWEN38_MAX_TREE_BR` | `4` | Max DFlash2 speculative tree branches (`1`, `2`, or `4`) |
 | `QWEN38_BAYES_PRUNER` | `1` | Enable online hardware-calibrated Bayes speculative pruner |
 | `QWEN38_Q4_DRAFT_HEAD` | `1` | Use Q4_0 draft LM head for DFlash2 |
 | `QWEN38_DFLASH_TAU` | `0.0` | DFlash2 confidence early-exit threshold |
-| `QWEN38_NO_DFLASH` | `0` | Set to `1` to disable DFlash2 speculation (pure AR) |
+| `QWEN38_NO_DFLASH` | `0` | Set to `1` to disable DFlash2 speculation |
 
 ---
 
@@ -177,6 +197,18 @@ curl -s http://127.0.0.1:8111/v1/messages \
     "messages": [{"role": "user", "content": "What is 17 * 23? Reply with just the number."}]
   }'
 ```
+
+## Acknowledgements & Credits
+
+This engine builds on ideas, weights, and open-source reference work shared by the Apple Silicon & speculative decoding community:
+
+- **Pavlo Molchanov (`@PavloMolchanov`) & NVIDIA Research** — **SoloSpec** (`101M` rank-128 LoRA self-drafter, LiteTree tree head, and quantized-draft / full-precision-verify insight): [X post](https://x.com/PavloMolchanov/status/2132752850732421168) · [NVlabs/SoloSpec](https://github.com/NVlabs/SoloSpec) · [nvidia/Qwen3.8-27B-SoloSpec](https://huggingface.co/nvidia/Qwen3.8-27B-SoloSpec) · `arXiv:2612.23239`.
+- **`@minimodels_ai`** — First Apple M5 Ultra Metal SoloSpec port & benchmark demonstrating >3.7× greedy speedup on Qwen3.8-27B: [X post](https://x.com/minimodels_ai/status/2132845041529848232) · [follow-up](https://x.com/minimodels_ai/status/2132878041223204872).
+- **`@bonellisystems`** — M5 Ultra Metal 4 hardware INT8 NAX (`231 TOPS` PLAIN8 NAX) inspiration & Zig+Metal benchmark discussion: [X post (207.6 tok/s)](https://x.com/bonellisystems/status/2126701827710435576) · [X post (231-TOPS INT8 NAX)](https://x.com/bonellisystems/status/2132477881137893455) · [bonellisystems/splash-m5-ultra](https://github.com/bonellisystems/splash-m5-ultra).
+- **`@Cut_Code`** — M5 Ultra Qwen3.8-27B 8-bit file-edit benchmark (`187 tok/s` motivation for our zero-cost prompt-lookup N-Gram hybrid): [X post](https://x.com/Cut_Code/status/2126679348312686793).
+- **Apple MLX Team** — `affine_qmm_t_int_nax` (`qmm_t_int_nax_staged_impl`) hardware INT8 NAX matrix multiplication algorithm adapted for our `2,369 tok/s` MLX8 prefill kernels: [ml-explore/mlx](https://github.com/ml-explore/mlx).
+- **Daniel Dalcu (`@ddalcu`)** — Target MLX 8-bit quantized checkpoint & `mlx-serve`: [ddalcu/Qwen3.8-27B-MLX-Serve-8bit](https://huggingface.co/ddalcu/Qwen3.8-27B-MLX-Serve-8bit).
+- **`incoai`** — Qwen3.8-27B DFlash2 speculative drafter: [incoai/Qwen3.8-27B-DFlash2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2).
 
 ## License
 
