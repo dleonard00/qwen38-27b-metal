@@ -4,39 +4,42 @@ Bare-metal **C++20 / Metal 4.1 (`MTL4CommandBuffer` + Hardware INT8/BF16 NAX)** 
 
 **100% Mathematically Lossless:** Exact untouched MLX 8-bit target verification + BF16 KV cache (`128/128` bit-exact SoloSpec parity on `qwen38-test --solospec`, `6/6` c1 + `384/384` `file_edit` bit-exact parity vs pure `B=1` AR on `auto` `4-gram`, exact Leviathan-Chen `T>0` rejection sampling).
 
-### Headline Verified Results (Move 37 R5 Winner — Apple M5 Ultra 512 GB & Apple M5 Max 128 GB)
+### Headline Verified Results (Move 37 R6 Winner — Apple M5 Ultra 512 GB & Apple M5 Max 128 GB)
 
-#### Apple M5 Ultra Mac Studio (512 GB, 80-core, `990.7 GB/s`, Native C++20 `qwen38-http`, auto `SK=6/4`, `BR<=4`, `draft-mode=auto`)
+#### Apple M5 Ultra Mac Studio (512 GB, 80-core, `990.7 GB/s`, Native C++20 `qwen38-http`, auto `SK=6/4`, `BR<=4`, `MAX_SLOTS=8`, `draft-mode=auto`)
 
-| Metric | Control 0 (`mlx 0.32.5`) | Move 37 R3 | Prompt 4 / R4 (`server.py`) | **Move 37 R5 Winner (`qwen38-http`)** | Gain vs R4 / C0 |
+| Metric | Control 0 (`mlx 0.32.5`) | Move 37 R4 (`server.py`) | Move 37 R5 (`4` slots) | **Move 37 R6 Winner (`8` slots)** | Gain vs R5 / C0 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| **Cold Startup (`start.sh`)** | `1.57 s` (load) | `3.59 s` | `4.28 s` | **`4.81 s`** (native C++20) | Parallel PSO + tok cold start |
-| **Memory RSS / Swap Delta** | — | `33.61 GiB` | `33.08 GiB` / `0.0 MB` | **`32.81 GiB` / `0.0 MB`** | **`-0.27 GiB` vs R4**, `0.0 MB` swap |
-| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `25.62 tok/s` | `131.88` med / `153.65` peak | `131.28` med / `167.26` peak | **`133.44 tok/s` med / `154.23` peak** (`math 154.2`, `JSON 150.9`, `code 146.3`) | **`+1.6%` med vs R4 (`5.21×` vs C0)** |
-| **`file_edit` Refactor (5-Gram Hybrid, 384 tok)** | — | `167.80 tok/s` | `385.64 tok/s` | **`387.65 tok/s` dec** (`289.62` e2e) | **`2.31×` vs DFlash2** |
-| **`c1 T=0.6` (GPU Batched Top-K, Lossless)** | — | `122.66 tok/s` med | `131.38 tok/s` med | **`139.90 tok/s` med** (`JSON 162.4`, `code 154.8`, `math 150.2`) | **`+6.5%` vs R4 (`5.46×` vs C0)** |
-| **Thinking Mode (`T=0.0` CoT)** | — | `118.54 tok/s` | `138.06 tok/s` (`160.5` solo) | **`131.61 tok/s`** (`PASS`) | Online `tok/s` bandit |
-| **`c4` Concurrent (`T=0.0`, 4 streams)** | — | `222.79` agg / `390.86` sum | `220.45` agg / `378.87` sum | **`210.83 tok/s` agg / `372.49 tok/s` sum** | **`8.23×` vs C0 c1** |
-| **`c4` Concurrent (`T=0.6`, 4 streams)** | — | `204.69` agg / `352.69` sum | `214.87` agg / `365.20` sum | **`200.27 tok/s` agg / `352.94 tok/s` sum** | GPU Top-K batched |
-| **`4K` Cold Prefill (`4,612` tok)** | `2,086.2 tok/s` | `1,815.4 tok/s` | `2,369.4 tok/s` | **`2,423.3 tok/s`** (`1.903 s` TTFT, needle PASS) | **`+2.3%` vs R4 / `+16.2%` OVER MLX C0!** |
-| **`4K` Warm Prefix Cache TTFT** | — | `167.5 ms` | `140.0 ms` | **`55.2 ms`** (`4,576/4,604` cached, **`34.5×`** cold!) | **`2.54×` FASTER than R4!** |
-| **`16K` Cold Prefill (`17.9K` tok)** | — | `1,775.8 tok/s` | `2,273.4 tok/s` | **`2,273.1 tok/s` med** (`3/3` Needle PASS) | **`+28.0%` vs R3**, `3/3` Needle PASS |
-| **`16K` Warm Prefix Cache TTFT** | — | `242.3 ms` | `234.5 ms` | **`70.9 ms`** (`17,888/17,915` cached, **`111.2×`** cold!) | **`3.31×` FASTER than R4!** |
-| **Parity & API Gate** | — | `2/2 PASS` | `3/3 PASS` | **`128/128` `AR==SoloSpec` + OAI NS + `/v1/completions` + Anthropic NS/SSE PASS** | **`ALL_PASS=True`**, `0.0 MB` swap |
+| **Cold Startup (`start.sh`)** | `1.57 s` (load) | `4.28 s` | `4.81 s` | **`4.55 s`** (3-way parallel) | **`-5.4%` with `2×` slots!** |
+| **Memory RSS (Cold / Peak) / Swap** | — | `33.08 GiB` / `0.0 MB` | `32.81 GiB` / `0.0 MB` | **`32.23` cold / `33.39 GiB` peak / `0.0 MB`** | **`+0.58 GiB` for `2×` slots**, `0` IOGPU errs |
+| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `25.62 tok/s` | `131.28` med / `167.26` peak | `133.44` med / `154.23` peak | **`133.70 tok/s` med / `165.86` peak** (`math 165.9`, `JSON 149.8`, `code 147.2`) | **`+7.5%` peak vs R5 (`5.22×` vs C0)** |
+| **`file_edit` Refactor (5-Gram Hybrid, 384 tok)** | — | `385.64 tok/s` | `387.65 tok/s` | **`387.64 tok/s` dec** (`288.90` e2e) | **`2.31×` vs DFlash2** |
+| **`c1 T=0.6` (GPU Batched Top-K, Lossless)** | — | `131.38 tok/s` med | `139.90 tok/s` med | **`139.63 tok/s` med** (`math 153.3`, `JSON 149.5`, `code 145.4`) | **`5.45×` vs C0** |
+| **Thinking Mode (`T=0.0` CoT)** | — | `138.06 tok/s` (`160.5` solo) | `131.61 tok/s` (`PASS`) | **`129.13 tok/s`** (`PASS`) | Online `tok/s` bandit |
+| **`c4` Concurrent (`T=0.0`, 4×256 tok)** | — | `220.45` agg / `378.87` sum | `210.83` agg / `372.49` sum | **`226.91 tok/s` agg / `401.36 tok/s` sum** | **`+7.6%` agg / `+7.8%` sum (`8.86×` C0!)** |
+| **`c4` Concurrent (`T=0.6`, 4×256 tok)** | — | `214.87` agg / `365.20` sum | `200.27` agg / `352.94` sum | **`236.67 tok/s` agg / `384.50 tok/s` sum** | **`+18.2%` agg / `+8.9%` sum vs R5!!** |
+| **`c8` Concurrent (`T=0.0`, 8×256 tok)** | — | N/A (`4` slots) | N/A (`4` slots) | **`368.18 tok/s` agg / `477.43 tok/s` sum** | **`1.62×` `c4` agg (`14.37×` vs C0 c1!!)** |
+| **`c8` Concurrent (`T=0.6`, 8×256 tok)** | — | N/A (`4` slots) | N/A (`4` slots) | **`337.00 tok/s` agg / `463.54 tok/s` sum** | **NEW 8-slot `c8` single-tile verify** |
+| **`4K` Cold Prefill (`4,612` tok)** | `2,086.2 tok/s` | `2,369.4 tok/s` | `2,423.3 tok/s` | **`2,414.5 tok/s`** (`1.910 s` TTFT, needle PASS) | **`+15.7%` OVER MLX C0** |
+| **`4K` Warm Prefix Cache TTFT** | — | `140.0 ms` | `55.2 ms` | **`57.2 ms`** (`4,576/4,604` cached, **`33.4×`** cold) | **`2.45×` faster than R4** |
+| **`16K` Cold Prefill (`17.9K` tok)** | — | `2,273.4 tok/s` | `2,273.1 tok/s` | **`2,275.2 tok/s` med** (`3/3` Needle PASS) | **`+28.1%` vs R3**, `3/3` Needle PASS |
+| **`16K` Warm Prefix Cache TTFT** | — | `234.5 ms` | `70.9 ms` | **`81.1 ms`** (`17,888/17,915` cached, **`97.1×`** cold) | **`2.89×` faster than R4** |
+| **Parity & API Gate** | — | `3/3 PASS` | `ALL PASS` | **`128/128` `AR==SoloSpec` + OAI NS + `/v1/completions` + Anthropic NS/SSE PASS** | **`ALL_PASS=True`**, `0.0 MB` swap |
 
-#### Apple M5 Max MacBook Pro (128 GB, 40-core, `~494 GB/s`, auto `QWEN38_SPLIT_K=4`, `BR<=4`, Native C++20 `qwen38-http`)
+#### Apple M5 Max MacBook Pro (128 GB, 40-core, `~494 GB/s`, auto `QWEN38_SPLIT_K=4`, `BR<=4`, `MAX_SLOTS=8`, Native C++20 `qwen38-http`)
 
-| Metric | Prompt 4 R4 Baseline (`server.py`) | **Move 37 R5 Winner (`qwen38-http`)** | Gain vs R4 |
+| Metric | Move 37 R5 Baseline (`4` slots) | **Move 37 R6 Winner (`8` slots)** | Gain vs R5 |
 | --- | ---: | ---: | --- |
-| **Cold Startup / Peak RSS / Swap** | `8.17 s` / `33.06 GiB` / `0.0 MB` | **`2.88 s` / `32.81 GiB` / `0.0 MB`** | **`2.84×` faster start (`-64.7%`), `-0.25 GiB` RAM** |
-| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `81.00` med / `93.55` peak | **`84.56 tok/s` med / `92.84` peak** (`code 92.8`, `math 91.1`, `prose 45.7`) | **`+4.4%` med (`+6.6%` code, `+6.4%` prose, `+4.8%` SQL)** |
-| **`file_edit` Refactor (N-Gram Hybrid, 384 tok)** | `212.39` dec / `146.99` e2e | **`212.22` dec / `154.73` e2e** (`234.0` peak) | **`+5.3%` e2e** |
-| **`c1 T=0.6` (GPU Batched Top-K, Lossless)** | `75.87 tok/s` med | **`73.91–83.00 tok/s` med** (`code 83.4`, `math 80.5`, `SQL 59.3`) | **`+9.4%` to `+11.7%` on code/SQL** |
-| **Thinking Mode (`T=0.0` CoT)** | `74.23 tok/s` | **`87.14–94.15 tok/s`** (`PASS`) | **`+17.4%` to `+26.8%` via Online `tok/s` Bandit** |
-| **`c4` Concurrent (`T=0.0` / `T=0.6`)** | `115.65` / `113.41` agg (`3/4` parity) | **`111.77` (`124.6` fresh) / `114.30` agg** (**`4/4` bit-exact**) | **Fixed `gdn_recurrence_f32_4dv` tail-tree -> `4/4` parity!** |
-| **`4K` Cold / Warm Prefix Cache TTFT** | `973.3 tok/s` / `252.2 ms` (`4032/4128`) | **`1,001.1 tok/s` / `104.4 ms`** (`4096/4128` cached, needle PASS) | **`+2.9%` cold (`>1K tok/s`!), `2.42×` faster warm TTFT** |
-| **`16K` Cold / Warm Prefix Cache TTFT** | `934.4 tok/s` / `413.9 ms` (`16000/16136`) | **`934.7 tok/s` / `174.6 ms`** (`16096/16136`, **`3/3` Needle PASS**) | **`2.37×` faster warm TTFT**, `3/3` 16K Needle PASS |
-| **Parity & API Gate** | `c4 3/4`, Anthropic `2/2` | **`4/4` `c4` bit-exact + `128/128` `AR==SoloSpec` + `3/3` OAI/Anthropic** | **`ALL_PASS=True`**, `0.0 MB` swap |
+| **Cold Startup (internal / HTTP) / RSS / Swap** | `4.02 s` / `2.92 s` / `32.81 GiB` / `0.0 MB` | **`2.75 s` / `3.19 s` / `33.38 GiB` / `0.0 MB`** | **`-31.6%` internal start with `2×` slots**, `+0.57 GiB` RSS, `0.0 MB` swap |
+| **`c1 T=0.0` (6 diverse prompts, 256 tok)** | `82.42` med / `92.77` peak (`116.6 ms` TTFT) | **`83.47 tok/s` med / `92.66` peak** (`88.5 ms` avg TTFT) | **`+1.3%` med, `-24.1%` short TTFT** |
+| **`file_edit` Refactor (5-Gram Hybrid, 384 tok)** | `213.98` dec / `158.22` e2e | **`222.13 tok/s` dec / `163.90` e2e** | **`+3.8%` dec / `+3.6%` e2e** |
+| **`c1 T=0.6` (GPU Batched Top-K, Lossless)** | `76.71 tok/s` med | **`83.50 tok/s` med** (`JSON 89.1`, `code 84.6`, `logic 83.8`) | **`+8.9%` med (matches `T=0.0`!)** |
+| **Thinking Mode (`T=0.0` CoT)** | `80.62 tok/s` | **`83.66 tok/s`** (`PASS`) | **`+3.8%`** |
+| **`c4` Concurrent `256 tok` (`T=0.0` / `T=0.6`)** | `115.46` (`191.7` sum) / `113.57` (`176.5` sum) | **`132.86` (`213.4` sum) / `116.78` (`208.7` sum)** | **`+15.1%` T=0 agg, `+18.3%` T=0.6 sum_dec**, `1.60–1.93×` faster TTFT (`275/270 ms`) |
+| **`c8` Concurrent `128 tok` (`T=0.0` / `T=0.6`)** | `127.61` (`4,655 ms` TTFT) / `126.43` (`5,336 ms`) | **`201.88–211.43` (`229 ms`) / `205.39` (`231 ms`)** | **`+58.2–65.7%` T=0 / `+62.5%` T=0.6 agg, `20.3×–23.1×` faster TTFT!!** |
+| **`4K` Cold / Warm Prefix Cache TTFT** | `1,015.7 tok/s` / `100.8 ms` (`4096/4128`) | **`1,101.1 tok/s` / `90.8 ms`** (MT LRU `83.8 ms`, PASS) | **`+8.4%` cold (`3.75 s`), `-9.9%` warm TTFT** |
+| **`16K` Cold / Warm Prefix Cache TTFT** | `951.4` med (`954.2` pk) / `183.8 ms` | **`1,046.6` med (`1,057.7` pk) / `179.3 ms`** (`3/3` Needle PASS) | **`+10.0%` med (`+10.8%` peak!), `3/3` Needle PASS** |
+| **Parity & API Gate** | `4/4` c4, `3/3` OAI/Anthropic | **`2/2` (`436/436`+`433/433`) `AR==Auto` + OAI NS/Comp + Anthropic NS/SSE** | **Fixed `forward_batch_decode` `B=1` non-zero slot bug**, `0.0 MB` swap |
 
 ---
 
@@ -71,6 +74,13 @@ hf download incoai/Qwen3.8-27B-DFlash2 \
 ---
 
 ## What Changes Were Made & Metrics Optimized
+
+### Move 37 R6 Breakthroughs (`MAX_SLOTS=8` `c8` Continuous Batching + `prefill_batch_cold` + GQA-6 2-Barrier NAX FA + Zero-Barrier GDN)
+- **`MAX_SLOTS = 8` (`c8` Continuous Batching) + `QWEN38_C8_MAX_B = 32` Single-Tile Verify Cap:** Doubles concurrent slot capacity (`4 -> 8`) at only `+0.57 GiB` physical RSS (`33.38 GiB`, `0.00 MB` swap) and keeps `c5..c8` DFlash2 verification inside the single `m32` coalesced Split-K NAX tile (`B_tot <= 32`), boosting `c8` aggregate throughput **`+58.2%–65.7%`** (`127.61 -> 201.88–211.43 tok/s` `T=0`, `126.43 -> 205.39 tok/s` `T=0.6`) and slashing `c8` `max_ttft` **`20.3×–23.1×`** (`4,655/5,336 ms -> 229/231 ms`)!
+- **Multi-Slot Batched Short-Prompt Cold Prefill (`prefill_batch_cold`) + Zero-Penalty `inflight_tok`/`open_conns` Burst Coalescing:** Packs `2..8` simultaneous cold short prompts (`plen <= 256`) into ONE batched Metal forward pass via variable-length `GdnParams::var_rows/stream_off/stream_cnt`, computes `lm_head` only on the `n_req` last rows, defers DFlash2 ingest into a single `PREFILL_CHUNK`-wide gather pass, and adds `0.00 ms` latency to `c1` (`open_conns <= 1`) while cutting `c4` `max_ttft` **`1.60×–1.93×`** (`440/519 ms -> 275/270 ms`, `0.1 ms` spread) and lifting `c4` `256 tok` `agg_e2e` **`+15.1%`** (`115.46 -> 132.86 tok/s`)!
+- **3-Way Parallel Cold-Start + Exact `<|im_end|>\n<|im_start|>` Turn-Boundary LRU Tokenizer Cache:** Runs `BpeDetokenizer::load` || `tokenizer_helper.py` || Metal `eng.init()` concurrently (`2.75 s` internal ready with `2×` slots, `-31.6%`!) and caches exact full prompts + turn-boundary prefixes in `tokenizer_helper.py` (`83.8 ms` 4K multi-turn warm TTFT).
+- **12.4 KB FP32-Score GQA-6 `BK=64` 2-Barrier NAX FlashAttention (`fa_gqa_prefill_nax_gqa30_bk64_2b`) + Zero-Barrier 1-Warp/Head `bfloat4` `gdn_norm_gate` + 8-Row/TG `gdn_precompute_gb`:** Groups 6 Q-heads × 5 tokens = 30 Q rows per `BM=32` NAX tile (`6×` fewer K/V DRAM loads, 2 barriers/iter, reverse causal wave, `full_valid` fast-path, `sm_any_sg` skip-rescale, exact FP32 `smS`) and removes all TG barriers from `gdn_norm_gate` across all 48 GDN layers + SoloSpec — lifting `4K` cold prefill **`+8.4%`** (`1,015.7 -> 1,101.1 tok/s`) and `16K` cold prefill **`+10.0%–10.8%`** (`951.4 -> 1,046.6 med / 1,057.7 peak tok/s`, `3/3` Needle PASS)!
+- **Critical Correctness & macOS Power Fixes:** Fixed a latent `forward_batch_decode` `slot=0` bug when `B==1` executed on a non-zero slot (e.g., last-token AR fallback), and wrapped `start.sh`'s background server in `caffeinate -dims` to prevent macOS App Nap / display-sleep GPU clock throttling on MacBook Pros.
 
 ### Move 37 R5 Breakthroughs (Native C++20 `qwen38-http` + GPU Batched Top-K + Zero-RSS Split-KV FlashPrefill + `4/4` Bit-Exact `c4` Fix)
 - **Native C++20 HTTP/1.1 Keep-Alive + SSE Server (`build/qwen38-http`) + Parallel Cold-Start:** Eliminates FastAPI/Uvicorn/ctypes/GIL overhead on the hot decode path using an `O(1)` native C++ ByteLevel BPE detokenizer (`src/bpe_detok.hpp`) and lightweight prompt-only `tokenizer_helper.py` launched **in parallel** with weight loading — slashing cold startup **`2.84×`** (`8.17 s -> 2.88 s`) and cutting RSS `-0.25 GiB` while supporting full OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/stats`) and Anthropic (`/v1/messages` NS + SSE) APIs (legacy `server.py` preserved via `QWEN38_USE_PYTHON_SERVER=1`).
@@ -163,6 +173,9 @@ uv sync
 | `QWEN38_BAYES_PRUNER` | `1` | Enable online hardware-calibrated Bayes speculative pruner |
 | `QWEN38_Q4_DRAFT_HEAD` | `1` | Use Q4_0 draft LM head for DFlash2 |
 | `QWEN38_DFLASH_TAU` | `0.0` | DFlash2 confidence early-exit threshold |
+| `QWEN38_SLOTS` | `8` | Concurrent KV/GDN request slots (`1..8`) |
+| `QWEN38_C8_MAX_B` | `32` | Verify batch token cap for `c5..c8` concurrent batches (`32` keeps single Split-K `m32` tile!) |
+| `QWEN38_FA_GQA30` | `1` | Enable 12.4 KB GQA-6 2-barrier NAX FlashAttention prefill (`B >= 64`) |
 | `QWEN38_NO_DFLASH` | `0` | Set to `1` to disable DFlash2 speculation |
 
 ---

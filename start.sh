@@ -114,7 +114,7 @@ cmd_start() {
   if url_ready; then echo "qwen38-27b-metal already running at ${URL}"; return 0; fi
   ensure_env
   if [[ "$USE_PY" == "1" ]]; then
-    nohup "$PYTHON_BIN" "$DIR/server.py" \
+    nohup caffeinate -dims "$PYTHON_BIN" "$DIR/server.py" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --dflash-dir "$DFLASH_DIR" \
@@ -123,7 +123,7 @@ cmd_start() {
       --max-ctx "$MAX_CTX" "$@" \
       </dev/null >>"$LOG_FILE" 2>&1 &
   else
-    nohup "$DIR/build/qwen38-http" \
+    nohup caffeinate -dims "$DIR/build/qwen38-http" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --dflash-dir "$DFLASH_DIR" \
