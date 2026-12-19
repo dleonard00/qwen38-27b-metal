@@ -18,12 +18,16 @@ struct SlotRuntime {
     bool in_think = false;
     bool solo_active = false;
     uint32_t df_full_streak = 0;
-    float solo_emit_ema = 10.0f;
+    uint32_t solo_cooldown = 0;
+    float df_emit_ema = 5.5f;
+    float solo_emit_ema = 11.0f;
 };
 
 struct Qwen38Handle {
     qwen38::Qwen38Engine eng;
     SlotRuntime rt[qwen38::Qwen38Engine::MAX_SLOTS];
+    double df_ms_ema = 64.0;
+    double solo_ms_ema = 122.0;
 };
 
 } // namespace
@@ -43,6 +47,8 @@ void* qwen38_create_v2(const char* model_dir, const char* metallib_path,
         delete h;
         return nullptr;
     }
+    h->df_ms_ema   = (h->eng.split_k() >= 6u) ? 44.0 : 64.0;
+    h->solo_ms_ema = (h->eng.split_k() >= 6u) ? 72.0 : 122.0;
     return h;
 }
 
@@ -73,7 +79,7 @@ int32_t qwen38_slot_prefill(
         if (prompt_ids[i] == 248068) r.in_think = true;
         else if (prompt_ids[i] == 248069) r.in_think = false;
     }
-    r.solo_active = false; r.df_full_streak = 0; r.solo_emit_ema = 10.0f;
+    r.solo_active = false; r.df_full_streak = 0; r.solo_cooldown = 0; r.df_emit_ema = 5.5f; r.solo_emit_ema = 11.0f;
 
     std::vector<int32_t> prompt(prompt_ids, prompt_ids + prompt_len);
     uint32_t cached = 0;
@@ -126,25 +132,34 @@ int32_t qwen38_step_c1(void* handle, int32_t slot, int32_t rem_tokens,
         }
     }
 
-    // 2. Move 37 Threshold-Triggered DFlash2 <-> SoloSpec Escalation + <think> Auto-Routing (--draft-mode auto)
-    // DFlash2 (3.5ms draft + 39.6ms verify) leads standard code/JSON/SQL/prose;
-    // SoloSpec (26.5ms Q4 draft + 32-node LiteTree) takes over on <think> CoT and saturated DFlash2 streaks (2x n_commit>=7)!
+    // 2. Move 37 R5 Hardware-Adaptive Online tok/s Bandit Router (DFlash2 <-> SoloSpec)
     bool can_solo = eng.solospec_enabled() && rem_tokens >= 2 && room >= 34u;
     bool can_df   = eng.dflash_enabled()   && rem_tokens >= 2 && room >= 10u;
-    bool pick_solo = can_solo && (!can_df || r.in_think || r.solo_active);
+    double ratio = h->solo_ms_ema / std::max(h->df_ms_ema, 1.0);
+    bool ultra_think_solo = r.in_think && (eng.split_k() >= 6u) && (ratio < 1.75) && (r.solo_cooldown == 0u);
+    bool pick_solo = can_solo && (!can_df || r.solo_active || ultra_think_solo);
 
     if (pick_solo) {
         std::vector<int32_t> em;
         em.reserve(32);
+        auto t0 = std::chrono::steady_clock::now();
         int32_t bonus = eng.solospec_step_slot(slot, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em);
+        double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (dt_ms > 5.0 && dt_ms < 500.0) h->solo_ms_ema = 0.85 * h->solo_ms_ema + 0.15 * dt_ms;
         for (int32_t t : em) {
             if (t == 248068) r.in_think = true;
             else if (t == 248069) r.in_think = false;
         }
         r.solo_emit_ema = 0.60f * r.solo_emit_ema + 0.40f * (float)em.size();
-        if (!r.in_think && (em.size() <= 6u || r.solo_emit_ema < 8.5f)) {
-            r.solo_active = false;
-            r.df_full_streak = 0u;
+        if (can_df) {
+            double solo_tps_cur = (double)em.size() / std::max(h->solo_ms_ema, 1.0);
+            double solo_tps_ema = (double)r.solo_emit_ema / std::max(h->solo_ms_ema, 1.0);
+            double df_tps_ref   = (double)std::max(r.df_emit_ema, 6.2f) / std::max(h->df_ms_ema, 1.0);
+            if (solo_tps_cur < df_tps_ref * 0.98 && solo_tps_ema < df_tps_ref * 0.98) {
+                r.solo_active = false;
+                r.df_full_streak = 0u;
+                r.solo_cooldown = 6u;
+            }
         }
         int cnt = std::min<int>((int)em.size(), rem_tokens);
         for (int i = 0; i < cnt; ++i) emitted_out[i] = em[i];
@@ -157,15 +172,20 @@ int32_t qwen38_step_c1(void* handle, int32_t slot, int32_t rem_tokens,
     if (can_df) {
         std::vector<int32_t> em;
         em.reserve(8);
+        auto t0 = std::chrono::steady_clock::now();
         int32_t bonus = eng.dflash2_step_slot(slot, r.cur_tok, r.temp, r.top_k, r.top_p, r.rng, em);
+        double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (dt_ms > 2.0 && dt_ms < 500.0) h->df_ms_ema = 0.85 * h->df_ms_ema + 0.15 * dt_ms;
         for (int32_t t : em) {
             if (t == 248068) r.in_think = true;
             else if (t == 248069) r.in_think = false;
         }
-        if (em.size() >= 7u) {
-            if (++r.df_full_streak >= 2u && can_solo) {
+        r.df_emit_ema = 0.65f * r.df_emit_ema + 0.35f * (float)em.size();
+        if (r.solo_cooldown > 0u) --r.solo_cooldown;
+        if (em.size() >= 8u) {
+            if (++r.df_full_streak >= 2u && can_solo && r.solo_cooldown == 0u) {
                 r.solo_active = true;
-                r.solo_emit_ema = 10.0f;
+                r.solo_emit_ema = (float)(ratio * 7.5);
             }
         } else {
             r.df_full_streak = 0u;

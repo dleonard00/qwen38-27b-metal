@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Control script for Qwen3.8-27B-8bit Bare-Metal Metal 4.1 Engine (MLX8 + Q4_0 DFlash2 + 4-Branch Adaptive Tree + Batched c2..c4).
+# Control script for Qwen3.8-27B-8bit Bare-Metal Metal 4.1 Native C++20 Engine (MLX8 + Q4_0 DFlash2 + SoloSpec + 5-Gram).
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -15,10 +15,21 @@ detect_dir() {
   done
   echo "$1"
 }
-MODEL_DIR="${QWEN38_MODEL_DIR:-${MODEL_DIR:-$(detect_dir   "$HOME/apps/ai/models/mlx-serve/ddalcu/Qwen3.8-27B-MLX-Serve-8bit"   "$HOME/apps/ai/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit"   "/Users/Shared/ai/models/mlx-serve/ddalcu/Qwen3.8-27B-MLX-Serve-8bit"   "$HOME/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit")}}"
-DFLASH_DIR="${QWEN38_DFLASH_DIR:-${DRAFT_DIR:-$(detect_dir   "$HOME/apps/ai/models/incoai/Qwen3.8-27B-DFlash2"   "/Users/Shared/ai/models/incoai/Qwen3.8-27B-DFlash2"   "$HOME/models/incoai/Qwen3.8-27B-DFlash2")}}"
-SOLOSPEC_DIR="${QWEN38_SOLOSPEC_DIR:-$(detect_dir   "$HOME/apps/ai/models/nvidia/Qwen3.8-27B-SoloSpec"   "/Users/Shared/ai/models/nvidia/Qwen3.8-27B-SoloSpec"   "$HOME/models/nvidia/Qwen3.8-27B-SoloSpec")}"
+MODEL_DIR="${QWEN38_MODEL_DIR:-${MODEL_DIR:-$(detect_dir \
+  "$HOME/apps/ai/models/mlx-serve/ddalcu/Qwen3.8-27B-MLX-Serve-8bit" \
+  "$HOME/apps/ai/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit" \
+  "/Users/Shared/ai/models/mlx-serve/ddalcu/Qwen3.8-27B-MLX-Serve-8bit" \
+  "$HOME/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit")}}"
+DFLASH_DIR="${QWEN38_DFLASH_DIR:-${DRAFT_DIR:-$(detect_dir \
+  "$HOME/apps/ai/models/incoai/Qwen3.8-27B-DFlash2" \
+  "/Users/Shared/ai/models/incoai/Qwen3.8-27B-DFlash2" \
+  "$HOME/models/incoai/Qwen3.8-27B-DFlash2")}}"
+SOLOSPEC_DIR="${QWEN38_SOLOSPEC_DIR:-$(detect_dir \
+  "$HOME/apps/ai/models/nvidia/Qwen3.8-27B-SoloSpec" \
+  "/Users/Shared/ai/models/nvidia/Qwen3.8-27B-SoloSpec" \
+  "$HOME/models/nvidia/Qwen3.8-27B-SoloSpec")}"
 DRAFT_MODE="${QWEN38_DRAFT_MODE:-auto}"
+USE_PY="${QWEN38_USE_PYTHON_SERVER:-0}"
 PYTHON_BIN="${QWEN38_PYTHON:-${DIR}/.venv/bin/python}"
 LOG_DIR="$DIR/logs"
 mkdir -p "$LOG_DIR"
@@ -36,23 +47,23 @@ export QWEN38_MAX_TREE_BR="${QWEN38_MAX_TREE_BR:-4}"
 export QWEN38_SPLIT_K="${QWEN38_SPLIT_K:-$DEF_SK}"
 export QWEN38_DRAFT_MODE="$DRAFT_MODE"
 export QWEN38_NGRAM="${QWEN38_NGRAM:-1}"
+export QWEN38_PYTHON="$PYTHON_BIN"
 
 usage() {
   cat <<EOF
-Usage: $0 {start|stop|restart|status|run|--help} [extra server.py flags...]
+Usage: $0 {start|stop|restart|status|run|--help} [extra server flags...]
 
 Environment variables:
-  MODEL_DIR / QWEN38_MODEL_DIR   Target model directory (default: \$HOME/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit)
-  DRAFT_DIR / QWEN38_DFLASH_DIR  DFlash2 drafter directory (default: \$HOME/models/incoai/Qwen3.8-27B-DFlash2)
+  MODEL_DIR / QWEN38_MODEL_DIR   Target model directory
+  DRAFT_DIR / QWEN38_DFLASH_DIR  DFlash2 drafter directory
+  QWEN38_SOLOSPEC_DIR            SoloSpec adapter+LiteTree directory
+  QWEN38_DRAFT_MODE              auto | solospec | dflash2 | none (default: auto)
   HOST / QWEN38_HOST             Bind host (default: 0.0.0.0)
   PORT / QWEN38_PORT             Bind port (default: 8111)
   MAX_CTX / QWEN38_MAX_CTX       Max context per slot (default: 32768)
   QWEN38_SPLIT_K                 Split-K factor 1..8 (auto: 6 on >=60 GPU cores, 4 otherwise)
   QWEN38_MAX_TREE_BR             Max speculative tree branches 1, 2, or 4 (default: 4)
-  QWEN38_BAYES_PRUNER            Enable Bayes speculative pruner (default: 1)
-  QWEN38_Q4_DRAFT_HEAD           Use Q4_0 draft LM head (default: 1)
-  QWEN38_DFLASH_TAU              DFlash2 confidence early-exit threshold (default: 0.0)
-  QWEN38_NO_DFLASH               Set to 1 to disable DFlash2 speculation
+  QWEN38_USE_PYTHON_SERVER       Set to 1 to use legacy FastAPI server.py instead of native C++20 qwen38-http
 EOF
 }
 
@@ -60,9 +71,18 @@ ensure_env() {
   if [[ ! -d "$DIR/.venv" && -z "${QWEN38_PYTHON:-}" ]]; then
     uv sync
   fi
-  if [[ ! -f "$DIR/build/libqwen38_metal.dylib" ]]; then
-    echo "Building libqwen38_metal.dylib..."
-    make -j4 metallib && make -j4 dylib
+  if [[ "$USE_PY" == "1" ]]; then
+    if [[ ! -f "$DIR/build/libqwen38_metal.dylib" ]]; then
+      echo "Building libqwen38_metal.dylib..."
+      if xcrun --find metal >/dev/null 2>&1; then make -j4 metallib; fi
+      make -j4 dylib
+    fi
+  else
+    if [[ ! -x "$DIR/build/qwen38-http" ]]; then
+      echo "Building native C++20 qwen38-http..."
+      if xcrun --find metal >/dev/null 2>&1; then make -j4 metallib; fi
+      make -j4 http
+    fi
   fi
 }
 
@@ -70,26 +90,49 @@ url_ready() { curl -sf -m 3 "${URL}/health" >/dev/null 2>&1; }
 
 cmd_run() {
   ensure_env
-  exec "$PYTHON_BIN" "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR" \
-    --dflash-dir "$DFLASH_DIR" \
-    --solospec-dir "$SOLOSPEC_DIR" \
-    --draft-mode "$DRAFT_MODE" \
-    --max-ctx "$MAX_CTX" "$@"
+  if [[ "$USE_PY" == "1" ]]; then
+    exec "$PYTHON_BIN" "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --dflash-dir "$DFLASH_DIR" \
+      --solospec-dir "$SOLOSPEC_DIR" \
+      --draft-mode "$DRAFT_MODE" \
+      --max-ctx "$MAX_CTX" "$@"
+  else
+    exec "$DIR/build/qwen38-http" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --dflash-dir "$DFLASH_DIR" \
+      --solospec-dir "$SOLOSPEC_DIR" \
+      --draft-mode "$DRAFT_MODE" \
+      --max-ctx "$MAX_CTX" \
+      --repo-dir "$DIR" "$@"
+  fi
 }
 
 cmd_start() {
   if url_ready; then echo "qwen38-27b-metal already running at ${URL}"; return 0; fi
   ensure_env
-  nohup "$PYTHON_BIN" "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR" \
-    --dflash-dir "$DFLASH_DIR" \
-    --solospec-dir "$SOLOSPEC_DIR" \
-    --draft-mode "$DRAFT_MODE" \
-    --max-ctx "$MAX_CTX" "$@" \
-    </dev/null >>"$LOG_FILE" 2>&1 &
+  if [[ "$USE_PY" == "1" ]]; then
+    nohup "$PYTHON_BIN" "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --dflash-dir "$DFLASH_DIR" \
+      --solospec-dir "$SOLOSPEC_DIR" \
+      --draft-mode "$DRAFT_MODE" \
+      --max-ctx "$MAX_CTX" "$@" \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  else
+    nohup "$DIR/build/qwen38-http" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --dflash-dir "$DFLASH_DIR" \
+      --solospec-dir "$SOLOSPEC_DIR" \
+      --draft-mode "$DRAFT_MODE" \
+      --max-ctx "$MAX_CTX" \
+      --repo-dir "$DIR" "$@" \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  fi
   echo $! >"$PID_FILE"
   for _ in $(seq 1 120); do
     if url_ready; then echo "qwen38-27b-metal ready at ${URL}"; return 0; fi

@@ -8,9 +8,10 @@ OBJCXXFLAGS = -O3 -std=c++20 -fobjc-arc -arch arm64 -I native
 METALFLAGS  = -std=metal4.1 -O3 -ffast-math -I metal
 LDFLAGS     = -lpthread -framework Metal -framework Foundation -framework Accelerate
 
-all: metallib dylib test
+all: metallib dylib test http
 dylib: build/libqwen38_metal.dylib
 test: build/qwen38-test
+http: build/qwen38-http
 metallib: build/qwen38.metallib
 
 build:
@@ -35,6 +36,12 @@ build/test_main.o: src/test_main.cpp src/engine.hpp src/weights.hpp src/arena.hp
 	$(CXX) $(CXXFLAGS) -c src/test_main.cpp -o $@
 
 build/qwen38-test: build/test_main.o build/metal_bridge.o
+	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
+
+build/http_server.o: src/http_server.cpp src/bpe_detok.hpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
+	$(CXX) $(CXXFLAGS) -c src/http_server.cpp -o $@
+
+build/qwen38-http: build/http_server.o build/metal_bridge.o
 	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
 
 clean:
