@@ -67,6 +67,7 @@ struct MMContext {
     MMBuffer* const_buf;
     size_t const_offset;
     bool residency_dirty;
+    id<NSObject> latency_activity;
 };
 
 extern "C" {
@@ -212,6 +213,9 @@ MMContext* mm_init(const char* metallib_path) {
         ctx->const_buf = nullptr;
         ctx->const_offset = 0;
         ctx->residency_dirty = false;
+        ctx->latency_activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
+                              reason:@"qwen38-27b-metal low-latency Metal 4 inference"];
 
         ctx->const_buf = mm_buf_alloc(ctx, CONST_RING_SIZE);
         if (!ctx->const_buf) {
@@ -251,6 +255,10 @@ void mm_residency_release(MMContext* ctx) {
             }
             ctx->queues[b] = nil;
         }
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
+        }
         ctx->queue = nil;
         if (ctx->residency) {
             [ctx->residency removeAllAllocations];
@@ -270,6 +278,10 @@ void mm_destroy(MMContext* ctx) {
             ctx->const_buf->buf = nil;
             delete ctx->const_buf;
             ctx->const_buf = nullptr;
+        }
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
         }
         ctx->queue = nil;
         ctx->residency = nil;
