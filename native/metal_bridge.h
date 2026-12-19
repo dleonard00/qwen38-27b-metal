@@ -79,6 +79,7 @@ void mm_enc_set_pipeline(MMContext* ctx, MMPipeline* pipe);
 void mm_enc_set_argtable(MMContext* ctx, MMArgTable* at);
 void mm_enc_set_tg_mem(MMContext* ctx, size_t bytes, uint32_t index);
 void mm_enc_barrier(MMContext* ctx);
+void mm_enc_blit_barrier(MMContext* ctx);
 void mm_enc_dispatch_tg(MMContext* ctx, uint32_t gx, uint32_t gy, uint32_t gz,
                         uint32_t tx, uint32_t ty, uint32_t tz);
 void mm_enc_dispatch_tg_indirect(MMContext* ctx, uint64_t indirect_gpu_addr,

@@ -37,14 +37,16 @@ LOG_FILE="$LOG_DIR/server-${PORT}.log"
 PID_FILE="$LOG_DIR/server-${PORT}.pid"
 URL="http://127.0.0.1:${PORT}"
 
-# Auto-select Split-K=6 on >=60-core M5 Ultra (B<=16 uses SK=6, B=17..32 & Q4 auto-cap at SK=4!), 4 on M5 Max
+# Auto-select Split-K=4 (uniform BK=64 DB) & SLOTS=16 on >=60-core M5 Ultra, SK=4 & SLOTS=8 on M5 Max
 GPU_CORES="$(ioreg -l 2>/dev/null | grep -m1 '"gpu-core-count"' | awk -F= '{gsub(/[^0-9]/,"",$2); print $2}' || true)"
 DEF_SK=4
-if [[ -n "$GPU_CORES" && "$GPU_CORES" -ge 60 ]]; then DEF_SK=6; fi
+DEF_SLOTS=8
+if [[ -n "$GPU_CORES" && "$GPU_CORES" -ge 60 ]]; then DEF_SK=4; DEF_SLOTS=16; fi
 
 export QWEN38_DFLASH_TAU="${QWEN38_DFLASH_TAU:-0.0}"
 export QWEN38_MAX_TREE_BR="${QWEN38_MAX_TREE_BR:-4}"
 export QWEN38_SPLIT_K="${QWEN38_SPLIT_K:-$DEF_SK}"
+export QWEN38_SLOTS="${QWEN38_SLOTS:-$DEF_SLOTS}"
 export QWEN38_DRAFT_MODE="$DRAFT_MODE"
 export QWEN38_NGRAM="${QWEN38_NGRAM:-1}"
 export QWEN38_PYTHON="$PYTHON_BIN"
@@ -114,7 +116,7 @@ cmd_start() {
   if url_ready; then echo "qwen38-27b-metal already running at ${URL}"; return 0; fi
   ensure_env
   if [[ "$USE_PY" == "1" ]]; then
-    nohup caffeinate -dims "$PYTHON_BIN" "$DIR/server.py" \
+    nohup /usr/bin/caffeinate -dims /usr/sbin/taskpolicy -a -t 0 -l 0 "$PYTHON_BIN" "$DIR/server.py" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --dflash-dir "$DFLASH_DIR" \
@@ -123,7 +125,7 @@ cmd_start() {
       --max-ctx "$MAX_CTX" "$@" \
       </dev/null >>"$LOG_FILE" 2>&1 &
   else
-    nohup caffeinate -dims "$DIR/build/qwen38-http" \
+    nohup /usr/bin/caffeinate -dims /usr/sbin/taskpolicy -a -t 0 -l 0 "$DIR/build/qwen38-http" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --dflash-dir "$DFLASH_DIR" \

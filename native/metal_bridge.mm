@@ -84,7 +84,25 @@ MMContext* mm_init(const char* metallib_path) {
         id<MTLLibrary> lib = nil;
         if (metallib_path && metallib_path[0] != '\0') {
             NSString* pathStr = [NSString stringWithUTF8String:metallib_path];
-            if ([pathStr hasSuffix:@".metal"]) {
+            NSFileManager* fm = [NSFileManager defaultManager];
+            BOOL useSource = [pathStr hasSuffix:@".metal"];
+            if (!useSource) {
+                NSString* rootDir = [[pathStr stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+                NSString* metalSrc = [[rootDir stringByAppendingPathComponent:@"metal"] stringByAppendingPathComponent:@"kernels_qwen38.metal"];
+                if (![fm fileExistsAtPath:pathStr]) {
+                    useSource = YES;
+                    pathStr = metalSrc;
+                } else if ([fm fileExistsAtPath:metalSrc]) {
+                    NSDate* libDate = [[fm attributesOfItemAtPath:pathStr error:nil] fileModificationDate];
+                    NSDate* srcDate = [[fm attributesOfItemAtPath:metalSrc error:nil] fileModificationDate];
+                    if (libDate && srcDate && [srcDate compare:libDate] == NSOrderedDescending) {
+                        fprintf(stderr, "[metal] kernels_qwen38.metal newer than %s — runtime-compiling Metal 4.1\n", metallib_path);
+                        useSource = YES;
+                        pathStr = metalSrc;
+                    }
+                }
+            }
+            if (useSource) {
                 NSString* rawSrc = [NSString stringWithContentsOfFile:pathStr encoding:NSUTF8StringEncoding error:&err];
                 if (!rawSrc) {
                     fprintf(stderr, "[metal] Failed to read shader source '%s': %s\n",
@@ -630,6 +648,13 @@ void mm_enc_barrier(MMContext* ctx) {
     if (!ctx || !ctx->encoder) return;
     [ctx->encoder barrierAfterEncoderStages:MTLStageDispatch
                         beforeEncoderStages:MTLStageDispatch
+                          visibilityOptions:MTL4VisibilityOptionDevice];
+}
+
+void mm_enc_blit_barrier(MMContext* ctx) {
+    if (!ctx || !ctx->encoder) return;
+    [ctx->encoder barrierAfterEncoderStages:(MTLStageBlit | MTLStageDispatch)
+                        beforeEncoderStages:(MTLStageBlit | MTLStageDispatch)
                           visibilityOptions:MTL4VisibilityOptionDevice];
 }
 

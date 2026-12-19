@@ -17,6 +17,7 @@
 #include <netinet/tcp.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -670,7 +671,7 @@ public:
         // 3. DFlash2 (4-Branch Adaptive Tree + Exact GPU Batched Top-K!)
         if (can_df) {
             std::vector<int32_t> em;
-            em.reserve(8);
+            em.reserve(64);
             auto t0 = std::chrono::steady_clock::now();
             int32_t bonus = eng->dflash2_step_slot(
                 slot, sl.cur_tok, sl.req->temperature, sl.req->top_k, sl.req->top_p, sl.rng, em
@@ -1593,7 +1594,16 @@ int main(int argc, char** argv) {
     std::string host         = getenv("QWEN38_HOST")         ? getenv("QWEN38_HOST")         : (getenv("HOST") ? getenv("HOST") : "0.0.0.0");
     int port                 = getenv("QWEN38_PORT")         ? atoi(getenv("QWEN38_PORT"))   : (getenv("PORT") ? atoi(getenv("PORT")) : 8111);
     uint32_t max_ctx         = getenv("QWEN38_MAX_CTX")      ? (uint32_t)atoi(getenv("QWEN38_MAX_CTX")) : (getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 32768u);
-    uint32_t slots           = getenv("QWEN38_SLOTS")        ? (uint32_t)atoi(getenv("QWEN38_SLOTS"))   : (uint32_t)Qwen38Engine::MAX_SLOTS;
+    uint32_t default_slots   = 8u;
+    {
+        char brand[128] = {};
+        size_t blen = sizeof(brand) - 1;
+        if (::sysctlbyname("machdep.cpu.brand_string", brand, &blen, nullptr, 0) == 0 &&
+            std::strstr(brand, "Ultra") != nullptr) {
+            default_slots = (uint32_t)Qwen38Engine::MAX_SLOTS;
+        }
+    }
+    uint32_t slots           = getenv("QWEN38_SLOTS")        ? (uint32_t)atoi(getenv("QWEN38_SLOTS"))   : default_slots;
     std::string shader_path;
     std::string repo_dir = ".";
 
