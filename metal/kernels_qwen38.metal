@@ -2675,7 +2675,7 @@ kernel void dflash2_noncausal_sdpa_batch(
 
 // Gather non-anchor prediction rows [blk*8 + 1 .. blk*8 + 7] -> [blk*7 + 0 .. blk*7 + 6]
 // Grid = (B_streams * 7), TG = (256)
-struct GatherPredParams { uint32_t B_streams, H; };
+struct GatherPredParams { uint32_t B_streams, H, K_pred; };
 kernel void dflash2_gather_pred_rows(
     device const bfloat* src       [[buffer(0)]], // [B_streams * 8, H]
     device bfloat* dst             [[buffer(1)]], // [B_streams * 7, H]
@@ -2683,10 +2683,11 @@ kernel void dflash2_gather_pred_rows(
     uint tgid                      [[threadgroup_position_in_grid]],
     uint tid                       [[thread_index_in_threadgroup]]
 ) {
-    uint total = p.B_streams * 7u;
+    uint K_p = (p.K_pred > 0u) ? p.K_pred : 7u;
+    uint total = p.B_streams * K_p;
     if (tgid >= total) return;
-    uint blk = tgid / 7u;
-    uint k   = tgid % 7u;
+    uint blk = tgid / K_p;
+    uint k   = tgid % K_p;
     uint src_row = blk * 8u + 1u + k;
     uint H4 = p.H >> 2;
     device const bfloat4* sp = (device const bfloat4*)(src + (uint64_t)src_row * p.H);
@@ -4739,6 +4740,139 @@ kernel void quantize_bf16_to_int8_g64(
         bfloat hi = (bfloat)sm;
         Xsum_hi[goff] = hi;
         Xsum_lo[goff] = (bfloat)(sm - (float)hi);
+    }
+}
+
+// Move 37 R7: Fused SiLU(g)*u + Symmetric per-64-group INT8 Quantization (0.000000 bit-exact to silu_pair + quantize_i8!)
+// Eliminates 64x (71.3 MB write + 71.3 MB read) = 9.13 GiB DRAM traffic + 64 GPU barriers per 2K chunk!
+// Grid = ((kg + 15) / 16, M_pad, 1), TG = (128, 1, 1)
+kernel void silu_pair_quant_int8_g64(
+    device const bfloat* G     [[buffer(0)]],
+    device const bfloat* U     [[buffer(1)]],
+    device int8_t* Xq          [[buffer(2)]],
+    device float*  Xs          [[buffer(3)]],
+    device bfloat* Xsum_hi     [[buffer(4)]],
+    device bfloat* Xsum_lo     [[buffer(5)]],
+    constant QuantInt8Params& p[[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    uint row = tgid.y;
+    uint g_in_tg = tid >> 3;
+    uint sub = tid & 7u;
+    uint g = tgid.x * 16u + g_in_tg;
+    if (row >= p.M_pad || g >= p.kg) return;
+    uint k0 = g * 64u + sub * 8u;
+    uint64_t off = (uint64_t)row * p.K + k0;
+    if (row >= p.M) {
+        *(device uint2*)(Xq + off) = uint2(0u, 0u);
+        if (sub == 0u) {
+            uint64_t goff = (uint64_t)row * p.kg + g;
+            Xs[goff] = 0.0f; Xsum_hi[goff] = (bfloat)0.0f; Xsum_lo[goff] = (bfloat)0.0f;
+        }
+        return;
+    }
+    float4 g0 = float4(*(device const bfloat4*)(G + off));
+    float4 u0 = float4(*(device const bfloat4*)(U + off));
+    float4 g1 = float4(*(device const bfloat4*)(G + off + 4u));
+    float4 u1 = float4(*(device const bfloat4*)(U + off + 4u));
+    float4 v0 = float4(bfloat4(float4(silu_f32(g0.x) * u0.x, silu_f32(g0.y) * u0.y,
+                                      silu_f32(g0.z) * u0.z, silu_f32(g0.w) * u0.w)));
+    float4 v1 = float4(bfloat4(float4(silu_f32(g1.x) * u1.x, silu_f32(g1.y) * u1.y,
+                                      silu_f32(g1.z) * u1.z, silu_f32(g1.w) * u1.w)));
+    float amax = max(max(max(fabs(v0.x), fabs(v0.y)), max(fabs(v0.z), fabs(v0.w))),
+                     max(max(fabs(v1.x), fabs(v1.y)), max(fabs(v1.z), fabs(v1.w))));
+    amax = max(amax, simd_shuffle_xor(amax, 1));
+    amax = max(amax, simd_shuffle_xor(amax, 2));
+    amax = max(amax, simd_shuffle_xor(amax, 4));
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    char4 q0 = char4(rint(v0 * inv));
+    char4 q1 = char4(rint(v1 * inv));
+    *(device uint2*)(Xq + off) = uint2(as_type<uint>(q0), as_type<uint>(q1));
+    int qsum = (int)q0.x + (int)q0.y + (int)q0.z + (int)q0.w + (int)q1.x + (int)q1.y + (int)q1.z + (int)q1.w;
+    qsum += simd_shuffle_xor(qsum, 1);
+    qsum += simd_shuffle_xor(qsum, 2);
+    qsum += simd_shuffle_xor(qsum, 4);
+    if (sub == 0u) {
+        float sc = amax / 127.0f;
+        uint64_t goff = (uint64_t)row * p.kg + g;
+        Xs[goff] = sc;
+        float sm = sc * (float)qsum;
+        bfloat hi = (bfloat)sm;
+        Xsum_hi[goff] = hi;
+        Xsum_lo[goff] = (bfloat)(sm - (float)hi);
+    }
+}
+
+// Move 37 R7: Fused RMSNorm(BF16) + Symmetric per-64-group INT8 Quantization (0.000000 bit-exact!)
+// Eliminates 128x (21 MB write + 21 MB read) = 5.37 GiB DRAM traffic + 128 GPU barriers per 2K chunk!
+// Grid = (M_pad, 1, 1), TG = (256, 1, 1)
+struct RmsQuantInt8Params { uint32_t M, D, kg, M_pad; float eps; };
+kernel void rms_norm_bf16_i8g64(
+    device const bfloat* X        [[buffer(0)]],
+    device const bfloat* W        [[buffer(1)]],
+    device int8_t* Xq             [[buffer(2)]],
+    device float*  Xs             [[buffer(3)]],
+    device bfloat* Xsum_hi        [[buffer(4)]],
+    device bfloat* Xsum_lo        [[buffer(5)]],
+    constant RmsQuantInt8Params& p[[buffer(6)]],
+    uint row                      [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]],
+    uint sg                       [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]]
+) {
+    if (row >= p.M_pad) return;
+    uint sub = tid & 7u;      // 0..7 -> 8 elems/lane -> 64 elems/group
+    uint g_base = tid >> 3;   // 0..31 (32 groups/sweep!)
+    if (row >= p.M) {
+        for (uint g = g_base; g < p.kg; g += 32u) {
+            uint k0 = g * 64u + sub * 8u;
+            *(device uint2*)(Xq + (uint64_t)row * p.D + k0) = uint2(0u, 0u);
+            if (sub == 0u) {
+                uint64_t goff = (uint64_t)row * p.kg + g;
+                Xs[goff] = 0.0f; Xsum_hi[goff] = (bfloat)0.0f; Xsum_lo[goff] = (bfloat)0.0f;
+            }
+        }
+        return;
+    }
+    device const bfloat* xr = X + (uint64_t)row * p.D;
+    float ss = 0.0f;
+    for (uint i = tid * 4u; i < p.D; i += 1024u) {
+        float4 v = float4(*(device const bfloat4*)(xr + i));
+        ss += dot(v, v);
+    }
+    threadgroup float sbuf[8];
+    float inv_rms = metal::precise::rsqrt(block_sum<256>(ss, sbuf, lane, sg) / (float)p.D + p.eps);
+    for (uint g = g_base; g < p.kg; g += 32u) {
+        uint k0 = g * 64u + sub * 8u;
+        float4 x0 = float4(*(device const bfloat4*)(xr + k0));
+        float4 x1 = float4(*(device const bfloat4*)(xr + k0 + 4u));
+        float4 w0 = float4(*(device const bfloat4*)(W + k0));
+        float4 w1 = float4(*(device const bfloat4*)(W + k0 + 4u));
+        float4 v0 = float4(bfloat4(x0 * inv_rms * w0));
+        float4 v1 = float4(bfloat4(x1 * inv_rms * w1));
+        float amax = max(max(max(fabs(v0.x), fabs(v0.y)), max(fabs(v0.z), fabs(v0.w))),
+                         max(max(fabs(v1.x), fabs(v1.y)), max(fabs(v1.z), fabs(v1.w))));
+        amax = max(amax, simd_shuffle_xor(amax, 1));
+        amax = max(amax, simd_shuffle_xor(amax, 2));
+        amax = max(amax, simd_shuffle_xor(amax, 4));
+        float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        char4 q0 = char4(rint(v0 * inv));
+        char4 q1 = char4(rint(v1 * inv));
+        *(device uint2*)(Xq + (uint64_t)row * p.D + k0) = uint2(as_type<uint>(q0), as_type<uint>(q1));
+        int qsum = (int)q0.x + (int)q0.y + (int)q0.z + (int)q0.w + (int)q1.x + (int)q1.y + (int)q1.z + (int)q1.w;
+        qsum += simd_shuffle_xor(qsum, 1);
+        qsum += simd_shuffle_xor(qsum, 2);
+        qsum += simd_shuffle_xor(qsum, 4);
+        if (sub == 0u) {
+            float sc = amax / 127.0f;
+            uint64_t goff = (uint64_t)row * p.kg + g;
+            Xs[goff] = sc;
+            float sm = sc * (float)qsum;
+            bfloat hi = (bfloat)sm;
+            Xsum_hi[goff] = hi;
+            Xsum_lo[goff] = (bfloat)(sm - (float)hi);
+        }
     }
 }
 
