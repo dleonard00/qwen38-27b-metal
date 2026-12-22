@@ -1,5 +1,7 @@
 # qwen38-27b-metal
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A custom C++20 and Apple Metal 4.1 inference engine and native HTTP server for **[`ddalcu/Qwen3.8-27B-MLX-Serve-8bit`](https://huggingface.co/ddalcu/Qwen3.8-27B-MLX-Serve-8bit)**, built and optimized specifically for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**.
 
 Qwen3.8-27B is a dense 27-billion-parameter hybrid linear-attention and full-attention model (~29 GB in Apple's 8-bit **MLX** quantized format). This engine pairs the untouched 8-bit target model with **tri-mode 100% lossless speculative decoding**—combining **[`nvidia/Qwen3.8-27B-SoloSpec`](https://huggingface.co/nvidia/Qwen3.8-27B-SoloSpec)** (**SoloSpec**, a lightweight self-drafting adapter trained to predict upcoming tokens from the model's own representations), **[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)** (**DFlash2**, a companion draft model), and zero-cost prompt-lookup drafting—delivering **5.1x faster single-user generation**, **16.3x faster code edits**, and **16 simultaneous users** at over **514 tokens/s**.
@@ -119,4 +121,4 @@ curl -s http://127.0.0.1:8111/v1/messages \
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) ([the-shop/mitnc](https://github.com/the-shop/mitnc)). Model weights remain subject to their respective upstream licenses.
