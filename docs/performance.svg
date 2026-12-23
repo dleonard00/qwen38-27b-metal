@@ -35,56 +35,56 @@
 
   <!-- Header -->
   <text x="28" y="36" class="font title">qwen38-27b-metal — Performance on Apple M5 Ultra (512 GB)</text>
-  <text x="28" y="56" class="font subtitle">8-bit MLX Qwen3.8-27B + SoloSpec &amp; DFlash2 engine vs stock MLX</text>
+  <text x="28" y="56" class="font subtitle">8-bit MLX Qwen3.8-27B + SoloSpec &amp; DFlash2 engine vs stock mlx-serve</text>
 
   <!-- Legend -->
   <rect x="28" y="72" width="12" height="12" rx="3" fill="url(#baseGrad)"/>
-  <text x="46" y="82" class="font legend">Stock MLX Baseline</text>
+  <text x="46" y="82" class="font legend">Stock mlx-serve Baseline</text>
   <rect x="238" y="72" width="12" height="12" rx="3" fill="url(#accentGrad)"/>
   <text x="256" y="82" class="font legend">qwen38-27b-metal</text>
   <line x1="28" y1="100" x2="832" y2="100" stroke="#1e293b" stroke-width="1"/>
   <text x="28" y="134" class="font row-label">Single-User Speed</text>
-  <text x="28" y="152" class="font row-sub">Median (peak 145.7 tokens/s)</text>
+  <text x="28" y="152" class="font row-sub">T=0.6 median (peak 188.6; mlx: 25.6)</text>
   <rect x="256" y="119" width="328" height="15" rx="4" fill="#1e293b"/>
   <rect x="256" y="142" width="328" height="18" rx="4" fill="#1e293b"/>
-  <rect x="256" y="119" width="64.5" height="15" rx="4" fill="url(#baseGrad)"/>
-  <text x="598" y="131" class="font val-base">25.6 tokens/s</text>
+  <rect x="256" y="119" width="123.8" height="15" rx="4" fill="url(#baseGrad)"/>
+  <text x="598" y="131" class="font val-base">50.5 tokens/s</text>
   <rect x="256" y="142" width="328.0" height="18" rx="4" fill="url(#accentGrad)"/>
-  <text x="598" y="155" class="font val-curr">130.2 tokens/s</text>
+  <text x="598" y="155" class="font val-curr">133.9 tokens/s</text>
   <rect x="724" y="126" width="110" height="28" rx="14" fill="url(#badgeGrad)" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="779.0" y="144" class="font badge-txt">5.1x faster</text>
+  <text x="779.0" y="144" class="font badge-txt">2.7x faster</text>
   <rect x="16" y="180" width="828" height="70" rx="8" fill="#161f2e" fill-opacity="0.55"/>
   <text x="28" y="208" class="font row-label">Code &amp; File Editing</text>
-  <text x="28" y="226" class="font row-sub">vs stock 1-user decode</text>
+  <text x="28" y="226" class="font row-sub">Refactoring decode (e2e: 334 vs 129)</text>
   <rect x="256" y="193" width="328" height="15" rx="4" fill="#1e293b"/>
   <rect x="256" y="216" width="328" height="18" rx="4" fill="#1e293b"/>
-  <rect x="256" y="193" width="20.1" height="15" rx="4" fill="url(#baseGrad)"/>
-  <text x="598" y="205" class="font val-base">25.6 tokens/s</text>
+  <rect x="256" y="193" width="148.7" height="15" rx="4" fill="url(#baseGrad)"/>
+  <text x="598" y="205" class="font val-base">189.6 tokens/s</text>
   <rect x="256" y="216" width="328.0" height="18" rx="4" fill="url(#accentGrad)"/>
-  <text x="598" y="229" class="font val-curr">418.2 tokens/s</text>
+  <text x="598" y="229" class="font val-curr">418.3 tokens/s</text>
   <rect x="724" y="200" width="110" height="28" rx="14" fill="url(#badgeGrad)" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="779.0" y="218" class="font badge-txt">16.3x faster</text>
+  <text x="779.0" y="218" class="font badge-txt">2.2x faster</text>
   <text x="28" y="282" class="font row-label">16 Simultaneous Users</text>
-  <text x="28" y="300" class="font row-sub">vs stock 1-user server</text>
+  <text x="28" y="300" class="font row-sub">End-to-end aggregate (16 users)</text>
   <rect x="256" y="267" width="328" height="15" rx="4" fill="#1e293b"/>
   <rect x="256" y="290" width="328" height="18" rx="4" fill="#1e293b"/>
-  <rect x="256" y="267" width="16.3" height="15" rx="4" fill="url(#baseGrad)"/>
-  <text x="598" y="279" class="font val-base">25.6 tokens/s</text>
+  <rect x="256" y="267" width="180.4" height="15" rx="4" fill="url(#baseGrad)"/>
+  <text x="598" y="279" class="font val-base">283.0 tokens/s</text>
   <rect x="256" y="290" width="328.0" height="18" rx="4" fill="url(#accentGrad)"/>
   <text x="598" y="303" class="font val-curr">514.5 tokens/s</text>
   <rect x="724" y="274" width="110" height="28" rx="14" fill="url(#badgeGrad)" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="779.0" y="292" class="font badge-txt">20.1x faster</text>
+  <text x="779.0" y="292" class="font badge-txt">1.8x faster</text>
   <rect x="16" y="328" width="828" height="70" rx="8" fill="#161f2e" fill-opacity="0.55"/>
-  <text x="28" y="356" class="font row-label">4K Prompt Reading</text>
+  <text x="28" y="356" class="font row-label">16K Prompt Reading</text>
   <text x="28" y="374" class="font row-sub">Cold prompt processing</text>
   <rect x="256" y="341" width="328" height="15" rx="4" fill="#1e293b"/>
   <rect x="256" y="364" width="328" height="18" rx="4" fill="#1e293b"/>
-  <rect x="256" y="341" width="277.8" height="15" rx="4" fill="url(#baseGrad)"/>
-  <text x="598" y="353" class="font val-base">2,086 tokens/s</text>
+  <rect x="256" y="341" width="275.1" height="15" rx="4" fill="url(#baseGrad)"/>
+  <text x="598" y="353" class="font val-base">2,009 tokens/s</text>
   <rect x="256" y="364" width="328.0" height="18" rx="4" fill="url(#accentGrad)"/>
-  <text x="598" y="377" class="font val-curr">2,463 tokens/s</text>
+  <text x="598" y="377" class="font val-curr">2,395 tokens/s</text>
   <rect x="724" y="348" width="110" height="28" rx="14" fill="url(#badgeGrad)" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="779.0" y="366" class="font badge-txt">+18% faster</text>
+  <text x="779.0" y="366" class="font badge-txt">+19% faster</text>
   <line x1="28" y1="412" x2="832" y2="412" stroke="#1e293b" stroke-width="1"/>
   <rect x="28.0" y="426" width="192.0" height="52" rx="8" fill="#161f2e" stroke="#263244" stroke-width="1"/>
   <text x="40.0" y="446" class="font stat-lbl">WARM PREFIX</text>

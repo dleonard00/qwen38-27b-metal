@@ -4,25 +4,34 @@
 
 A custom C++20 and Apple Metal 4.1 inference engine and native HTTP server for **[`ddalcu/Qwen3.8-27B-MLX-Serve-8bit`](https://huggingface.co/ddalcu/Qwen3.8-27B-MLX-Serve-8bit)**, built and optimized specifically for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**.
 
-Qwen3.8-27B is a dense 27-billion-parameter hybrid linear-attention and full-attention model (~29 GB in Apple's 8-bit **MLX** quantized format). This engine pairs the untouched 8-bit target model with **tri-mode 100% lossless speculative decoding**—combining **[`nvidia/Qwen3.8-27B-SoloSpec`](https://huggingface.co/nvidia/Qwen3.8-27B-SoloSpec)** (**SoloSpec**, a lightweight self-drafting adapter trained to predict upcoming tokens from the model's own representations), **[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)** (**DFlash2**, a companion draft model), and zero-cost prompt-lookup drafting—delivering **5.1x faster single-user generation**, **16.3x faster code edits**, and **16 simultaneous users** at over **514 tokens/s**.
+Qwen3.8-27B is a dense 27-billion-parameter hybrid linear-attention and full-attention model (~29 GB in Apple's 8-bit **MLX** quantized format). This engine pairs the untouched 8-bit target model with **tri-mode 100% lossless speculative decoding**—combining **[`nvidia/Qwen3.8-27B-SoloSpec`](https://huggingface.co/nvidia/Qwen3.8-27B-SoloSpec)** (**SoloSpec**, a lightweight self-drafting adapter trained to predict upcoming tokens from the model's own representations), **[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)** (**DFlash2**, a companion draft model), and zero-cost prompt-lookup drafting—delivering **2.7x faster** single-user generation than current `mlx-serve` (**5.1x** vs stock `mlx`), **418 tokens/s** code refactoring (**2.2x** vs `mlx-serve`), and **16 simultaneous users** at over **514 tokens/s** (**1.8x–2.0x** vs `mlx-serve`).
 
 ## Performance at a Glance
 
 ![qwen38-27b-metal Performance Comparison](docs/performance.svg)
 
-All measurements were verified on a single Apple M5 Ultra Mac Studio (512 GB unified memory, 80-core GPU) with zero disk swap and zero GPU errors:
+All measurements were verified on a single Apple M5 Ultra Mac Studio (512 GB unified memory, 80-core GPU) with zero disk swap and zero GPU errors. Stock baselines below are from current `mlx-serve` (8-bit), with earlier non-speculative `mlx` numbers noted where applicable:
 
-| Benchmark | Stock Baseline (`mlx`) | `qwen38-27b-metal` | Improvement |
+| Benchmark | Stock Baseline (`mlx-serve` / `mlx`) | `qwen38-27b-metal` | Improvement |
 | --- | ---: | ---: | --- |
-| **Single-User Speed (deterministic)** | 25.6 tokens/s | **130.2 tokens/s** median (**145.7** peak) | **5.1x faster** |
-| **Single-User Speed (creative, temp 0.6)** | — | **133.9 tokens/s** median (**188.6** peak) | **5.2x** vs stock deterministic |
-| **Thinking Mode (step-by-step reasoning)** | — | **159.9 tokens/s** | 100% lossless reasoning |
-| **Code & File Editing (refactoring)** | 25.6 tokens/s | **418.3 tokens/s** decode (**334.3** end-to-end) | **16.3x faster** decode |
-| **4 Simultaneous Users** | — | **227.7** end-to-end / **382.9 tokens/s** combined | **8.9x** vs 1-user baseline |
-| **8 Simultaneous Users** | — | **330.6** end-to-end / **445.8 tokens/s** combined | **12.9x** vs 1-user baseline |
-| **16 Simultaneous Users** | — | **514.5** end-to-end / **668.5 tokens/s** combined | **20.1x** vs 1-user baseline |
-| **4K Prompt Reading (cold / warm prefix)** | 2,086.2 tokens/s | **2,463.3 tokens/s** / **55.7 ms** warm | **+18% faster** cold (29.8x warm) |
-| **16K Prompt Reading (cold / warm prefix)** | — | **2,394.6 tokens/s** / **78.0 ms** warm | **85.9x** warm vs cold, 3/3 needle pass |
+| **Single-User Speed (deterministic)** | 25.6 tokens/s (`mlx`, no spec) | **130.2 tokens/s** median (**145.7** peak) | **5.1x faster** vs `mlx` (**2.6x** vs `mlx-serve` T=0.6) |
+| **Single-User Speed (creative, temp 0.6)** | 50.5 tokens/s (`mlx-serve`) | **133.9 tokens/s** median (**188.6** peak) | **2.7x faster** (**3.7x** peak) |
+| **Thinking Mode (step-by-step reasoning)** | 71.2 tokens/s (`mlx-serve`) | **159.9 tokens/s** | **2.2x faster** (100% lossless reasoning) |
+| **Code & File Editing (refactoring)** | 189.6 decode / 129.3 e2e (`mlx-serve`) | **418.3 tokens/s** decode (**334.3** end-to-end) | **2.2x faster** decode (**2.6x** end-to-end) |
+| **4 Simultaneous Users** | 174.6 e2e / 209.7 combined (`mlx-serve`) | **227.7** end-to-end / **382.9 tokens/s** combined | **1.3x** e2e / **1.8x** combined |
+| **8 Simultaneous Users** | 179.5 e2e / 199.1 combined (`mlx-serve`) | **330.6** end-to-end / **445.8 tokens/s** combined | **1.8x** e2e / **2.2x** combined |
+| **16 Simultaneous Users** | 283.0 e2e / 333.9 combined (`mlx-serve`) | **514.5** end-to-end / **668.5 tokens/s** combined | **1.8x** e2e / **2.0x** combined |
+| **4K Prompt Reading (cold / warm prefix)** | 2,393.3 tok/s / 65.7 ms exact (404 ms tail) *(2,086.2 `mlx`)* | **2,463.3 tokens/s** / **55.7 ms** warm | **+3%** vs `mlx-serve` (**+18%** vs `mlx`), **7.3x** tail-edit |
+| **16K Prompt Reading (cold / warm prefix)** | 2,008.7 tok/s / 133.9 ms exact (182.8 ms tail) | **2,394.6 tokens/s** / **78.0 ms** warm | **+19% faster** cold (**1.7x–2.3x** warm), 3/3 needle pass |
+
+## Quality & Accuracy (gBench)
+
+Evaluated live over HTTP on the local `gBench` suite (Dec 2026):
+
+- **Tier 1 Golden Set:** **PASS 14/14** (100%)
+- **Tier 2 Evals (`--eval-limit 10`, 8/8 text suites):** **69.3%** raw overall | **69.3%** nuanced adjusted (+0.0)
+- **Standout Suites:** `gsm8k` **100.0%**, `seal_tools` **97.1%**, `amc_aime` **80.0%** (`medxpertqa`, `mmlu_redux`, `multilingual_mmlu` 70.0% each)
+- **API & Tool Calling:** Verified structured OpenAI `tool_calls` (streaming & non-streaming) and `role: "tool"` / chat-template round-trip handling.
 
 ## What This Engine Accomplishes
 
