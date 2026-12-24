@@ -5,6 +5,9 @@ set -euo pipefail
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
+if [[ -f "$DIR/.env" ]]; then
+  set -a; source "$DIR/.env"; set +a
+fi
 
 HOST="${QWEN38_HOST:-${HOST:-0.0.0.0}}"
 PORT="${QWEN38_PORT:-${PORT:-8111}}"
@@ -16,18 +19,14 @@ detect_dir() {
   echo "$1"
 }
 MODEL_DIR="${QWEN38_MODEL_DIR:-${MODEL_DIR:-$(detect_dir \
-  "$HOME/apps/ai/models/mlx-serve/ddalcu/Qwen3.8-27B-MLX-Serve-8bit" \
-  "$HOME/apps/ai/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit" \
-  "/Users/Shared/ai/models/mlx-serve/ddalcu/Qwen3.8-27B-MLX-Serve-8bit" \
-  "$HOME/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit")}}"
+  "$HOME/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit" \
+  "$HOME/models/Qwen3.8-27B-MLX-Serve-8bit")}}"
 DFLASH_DIR="${QWEN38_DFLASH_DIR:-${DRAFT_DIR:-$(detect_dir \
-  "$HOME/apps/ai/models/incoai/Qwen3.8-27B-DFlash2" \
-  "/Users/Shared/ai/models/incoai/Qwen3.8-27B-DFlash2" \
-  "$HOME/models/incoai/Qwen3.8-27B-DFlash2")}}"
+  "$HOME/models/incoai/Qwen3.8-27B-DFlash2" \
+  "$HOME/models/Qwen3.8-27B-DFlash2")}}"
 SOLOSPEC_DIR="${QWEN38_SOLOSPEC_DIR:-$(detect_dir \
-  "$HOME/apps/ai/models/nvidia/Qwen3.8-27B-SoloSpec" \
-  "/Users/Shared/ai/models/nvidia/Qwen3.8-27B-SoloSpec" \
-  "$HOME/models/nvidia/Qwen3.8-27B-SoloSpec")}"
+  "$HOME/models/nvidia/Qwen3.8-27B-SoloSpec" \
+  "$HOME/models/Qwen3.8-27B-SoloSpec")}"
 DRAFT_MODE="${QWEN38_DRAFT_MODE:-auto}"
 USE_PY="${QWEN38_USE_PYTHON_SERVER:-0}"
 PYTHON_BIN="${QWEN38_PYTHON:-${DIR}/.venv/bin/python}"

@@ -560,7 +560,7 @@ def main():
     )
     default_solospec_dir = (
         os.environ.get("QWEN38_SOLOSPEC_DIR")
-        or os.path.expanduser("~/apps/ai/models/nvidia/Qwen3.8-27B-SoloSpec")
+        or os.path.expanduser("~/models/nvidia/Qwen3.8-27B-SoloSpec")
     )
     p = argparse.ArgumentParser(
         description="Bare-metal C++20 / Metal 4.1 + NAX server for ddalcu/Qwen3.8-27B-MLX-Serve-8bit + SoloSpec / DFlash2."

@@ -68,13 +68,13 @@ Download the 8-bit MLX target model (~29 GB) along with the SoloSpec (~402 MB) a
 
 ```bash
 hf download ddalcu/Qwen3.8-27B-MLX-Serve-8bit \
-  --local-dir "$HOME/apps/ai/models/mlx-serve/ddalcu/Qwen3.8-27B-MLX-Serve-8bit"
+  --local-dir "$HOME/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit"
 
 hf download nvidia/Qwen3.8-27B-SoloSpec \
-  --local-dir "$HOME/apps/ai/models/nvidia/Qwen3.8-27B-SoloSpec"
+  --local-dir "$HOME/models/nvidia/Qwen3.8-27B-SoloSpec"
 
 hf download incoai/Qwen3.8-27B-DFlash2 \
-  --local-dir "$HOME/apps/ai/models/incoai/Qwen3.8-27B-DFlash2"
+  --local-dir "$HOME/models/incoai/Qwen3.8-27B-DFlash2"
 ```
 
 ### 2. Build & Start the Server
@@ -87,8 +87,8 @@ make -j4 metallib && make -j4 all
 uv sync
 
 # Start the server in the background (waits for /health)
-MODEL_DIR="$HOME/apps/ai/models/mlx-serve/ddalcu/Qwen3.8-27B-MLX-Serve-8bit" \
-DRAFT_DIR="$HOME/apps/ai/models/incoai/Qwen3.8-27B-DFlash2" \
+MODEL_DIR="$HOME/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit" \
+DRAFT_DIR="$HOME/models/incoai/Qwen3.8-27B-DFlash2" \
 ./start.sh start
 
 # Check status, health, or stop
