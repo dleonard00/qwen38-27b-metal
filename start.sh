@@ -11,7 +11,7 @@ fi
 
 HOST="${QWEN38_HOST:-${HOST:-0.0.0.0}}"
 PORT="${QWEN38_PORT:-${PORT:-8111}}"
-MAX_CTX="${QWEN38_MAX_CTX:-${MAX_CTX:-32768}}"
+MAX_CTX="${QWEN38_MAX_CTX:-${MAX_CTX:-262144}}"
 detect_dir() {
   for cand in "$@"; do
     if [[ -n "$cand" && -d "$cand" ]]; then echo "$cand"; return 0; fi
@@ -61,7 +61,7 @@ Environment variables:
   QWEN38_DRAFT_MODE              auto | solospec | dflash2 | none (default: auto)
   HOST / QWEN38_HOST             Bind host (default: 0.0.0.0)
   PORT / QWEN38_PORT             Bind port (default: 8111)
-  MAX_CTX / QWEN38_MAX_CTX       Max context per slot (default: 32768)
+  MAX_CTX / QWEN38_MAX_CTX       Max context per slot (default: 262144)
   QWEN38_SPLIT_K                 Split-K factor 1..8 (auto: 6 on >=60 GPU cores, 4 otherwise)
   QWEN38_MAX_TREE_BR             Max speculative tree branches 1, 2, or 4 (default: 4)
   QWEN38_USE_PYTHON_SERVER       Set to 1 to use legacy FastAPI server.py instead of native C++20 qwen38-http

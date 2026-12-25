@@ -13,6 +13,8 @@ from transformers import AutoTokenizer
 TOK_THINK_OPEN = 248068
 TOK_THINK_CLOSE = 248069
 MAX_CACHE = 16
+MAX_CACHE_ITEM_TOKENS = 65536
+MAX_CACHE_TOTAL_TOKENS = 262144
 
 
 def main():
@@ -22,10 +24,14 @@ def main():
     pref_cache = OrderedDict()   # prefix_str (ending at <|im_end|>\n or <|im_end|>) -> list[int]
 
     def put_lru(cache, key, val):
+        if len(val) > MAX_CACHE_ITEM_TOKENS:
+            return
         cache[key] = val
         cache.move_to_end(key)
-        while len(cache) > MAX_CACHE:
-            cache.popitem(last=False)
+        total_toks = sum(len(v) for v in cache.values())
+        while len(cache) > MAX_CACHE or (total_toks > MAX_CACHE_TOTAL_TOKENS and len(cache) > 1):
+            _, ev = cache.popitem(last=False)
+            total_toks -= len(ev)
 
     def encode_cached(text):
         hit = full_cache.get(text)
@@ -45,7 +51,7 @@ def main():
         else:
             ids = tok.encode(text, add_special_tokens=False)
         put_lru(full_cache, text, ids)
-        if len(ids) >= 256:
+        if 256 <= len(ids) <= MAX_CACHE_ITEM_TOKENS:
             # Cache exact turn-boundary prefix ending at last <|im_end|>\n (before <|im_start|>)
             sp = text.rfind("<|im_end|>\n<|im_start|>")
             if sp > 0:
@@ -111,6 +117,12 @@ def main():
                         t_type = body["thinking"].get("type", "enabled")
                         kw["enable_thinking"] = (t_type != "disabled")
                     enable_thinking = kw.pop("enable_thinking", True)
+                if "reasoning_effort" not in kw:
+                    re_val = body.get("reasoning_effort")
+                    if re_val is None and isinstance(body.get("reasoning"), dict):
+                        re_val = body["reasoning"].get("effort")
+                    if re_val is not None:
+                        kw["reasoning_effort"] = re_val
                 tools = body.get("tools")
                 if tools:
                     kw["tools"] = tools

@@ -103,7 +103,9 @@ void qwen38_slot_save_prefix(void* handle, int32_t slot) {
 
 void qwen38_slot_release(void* handle, int32_t slot) {
     if (!handle || slot < 0 || slot >= (int32_t)qwen38::Qwen38Engine::MAX_SLOTS) return;
-    static_cast<Qwen38Handle*>(handle)->rt[slot].active = false;
+    auto* h = static_cast<Qwen38Handle*>(handle);
+    h->rt[slot].active = false;
+    h->eng.release_slot_kv(slot);
 }
 
 int32_t qwen38_step_c1(void* handle, int32_t slot, int32_t rem_tokens,
@@ -115,7 +117,13 @@ int32_t qwen38_step_c1(void* handle, int32_t slot, int32_t rem_tokens,
     *emitted_cnt_out = 0;
     if (rem_tokens <= 0) return 0;
 
-    uint32_t room = (eng.seq_len(slot) + 1u < eng.max_ctx()) ? (eng.max_ctx() - eng.seq_len(slot) - 1u) : 0u;
+    uint32_t slen = eng.seq_len(slot);
+    uint32_t cap  = eng.slot_kv_cap(slot);
+    if (slen + 64u >= cap && cap < eng.max_ctx()) {
+        eng.ensure_slot_kv_room(slot, std::min(eng.max_ctx(), slen + 4096u));
+        cap = eng.slot_kv_cap(slot);
+    }
+    uint32_t room = (slen + 1u < cap) ? (cap - slen - 1u) : 0u;
     if (room == 0u) return -3;
 
     // 1. Zero-Cost Prompt-Lookup N-Gram Hybrid (0.00ms draft on file edits/refactors; 100% lossless!)
@@ -228,8 +236,13 @@ int32_t qwen38_step_batch(void* handle, const int32_t* slot_ids, int32_t B,
         int s = slot_ids[i];
         if (s < 0 || s >= (int32_t)qwen38::Qwen38Engine::MAX_SLOTS) return -1;
         uint32_t slen = eng.seq_len(s);
-        if (slen + 1u >= eng.max_ctx()) return -3;
-        if (slen + 10u >= eng.max_ctx()) all_df_room = false;
+        uint32_t cap  = eng.slot_kv_cap(s);
+        if (slen + 64u >= cap && cap < eng.max_ctx()) {
+            eng.ensure_slot_kv_room(s, std::min(eng.max_ctx(), slen + 4096u));
+            cap = eng.slot_kv_cap(s);
+        }
+        if (slen + 1u >= cap) return -3;
+        if (slen + 10u >= cap) all_df_room = false;
         if (eng.df_len(s) != slen) all_df_room = false;
         anchors[i] = h->rt[s].cur_tok;
         temps[i]   = h->rt[s].temp;

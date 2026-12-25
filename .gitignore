@@ -34,3 +34,6 @@ cache/
 .DS_Store
 .vscode/
 .idea/
+mm_sidecar/.venv/
+mm_sidecar/**/__pycache__/
+*.baseline

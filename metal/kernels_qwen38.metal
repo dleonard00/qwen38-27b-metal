@@ -1658,13 +1658,27 @@ kernel void gdn_norm_gate_quant_int8(
 
 // ============================================================================
 // 6. Full Attention (24 Q heads, 4 KV heads, HD=256, output gate=sigmoid, RoPE 64)
-//    Head-major KV cache: [MAX_SLOTS, 4, max_ctx, 256] for direct-device NAX FA2!
+//    Elastic Head-Major KV pool: [4, kv_pool_tokens, 256] for direct-device NAX FA2!
+//    Each slot owns a contiguous token span [slot_kv_base[slot], +slot_kv_cap).
 // ============================================================================
 
+// Exact FP64->FP32 precomputed inverse frequencies for Qwen3.8 FA RoPE (rotary_dim=64, theta=10000000.0)
+constant constexpr float FA_ROPE_INV_FREQ[32] = {
+    1.000000000e+00f, 6.042963862e-01f, 3.651741147e-01f, 2.206734121e-01f,
+    1.333521456e-01f, 8.058422059e-02f, 4.869675264e-02f, 2.942727134e-02f,
+    1.778279431e-02f, 1.074607857e-02f, 6.493816152e-03f, 3.924189601e-03f,
+    2.371373819e-03f, 1.433012541e-03f, 8.659643354e-04f, 5.232990952e-04f,
+    3.162277571e-04f, 1.910952997e-04f, 1.154782003e-04f, 6.978306192e-05f,
+    4.216964953e-05f, 2.548296834e-05f, 1.539926598e-05f, 9.305720596e-06f,
+    5.623413472e-06f, 3.398208264e-06f, 2.053525122e-06f, 1.240937763e-06f,
+    7.498941841e-07f, 4.531583500e-07f, 2.738419767e-07f, 1.654817083e-07f,
+};
+
 struct FaPrepParams {
-    uint32_t B, q_heads, kv_heads, head_dim, qkv_dim, max_ctx, q_head_major;
-    uint32_t slot_stride; // 4 * max_ctx * 256
+    uint32_t B, q_heads, kv_heads, head_dim, qkv_dim, kv_pool_tokens, q_head_major, _pad0;
     float rope_theta, eps;
+    uint32_t slot_kv_base[16];
+    int32_t  slot_rope_delta[16];
 };
 
 // Grid = (28, B), TG = (256)
@@ -1676,8 +1690,8 @@ kernel void fa_qkv_norm_rope_kv_write(
     device const uint32_t* pos_ids [[buffer(4)]],
     device bfloat* q_out           [[buffer(5)]], // [B, 24, 256] or [24, B, 256]
     device bfloat* gate_out        [[buffer(6)]], // [B, 24, 256]
-    device bfloat* k_cache         [[buffer(7)]], // [MAX_SLOTS, 4, max_ctx, 256]
-    device bfloat* v_cache         [[buffer(8)]], // [MAX_SLOTS, 4, max_ctx, 256]
+    device bfloat* k_cache         [[buffer(7)]], // [4, kv_pool_tokens, 256]
+    device bfloat* v_cache         [[buffer(8)]], // [4, kv_pool_tokens, 256]
     constant FaPrepParams& p       [[buffer(9)]],
     uint2 tgid                     [[threadgroup_position_in_grid]],
     uint tid                       [[thread_index_in_threadgroup]],
@@ -1686,7 +1700,9 @@ kernel void fa_qkv_norm_rope_kv_write(
 ) {
     uint hb = tgid.x, b = tgid.y;
     if (b >= p.B || hb >= p.q_heads + p.kv_heads) return;
-    uint pos = pos_ids[b];
+    uint slot = (uint)slot_ids[b];
+    uint kv_pos = pos_ids[b];
+    int32_t rope_pos = (int32_t)kv_pos + p.slot_rope_delta[slot];
     threadgroup float sbuf[8];
     threadgroup float nbuf[256];
 
@@ -1702,7 +1718,7 @@ kernel void fa_qkv_norm_rope_kv_write(
         float ov = qn;
         if (tid < 64u) {
             uint fi = (tid < 32u) ? tid : (tid - 32u);
-            float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 64.0f);
+            float ang = (float)rope_pos * FA_ROPE_INV_FREQ[fi];
             float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
             float x0 = nbuf[fi], x1 = nbuf[fi + 32u];
             ov = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
@@ -1720,10 +1736,9 @@ kernel void fa_qkv_norm_rope_kv_write(
         q_out[qrow * 256u + tid] = (bfloat)ov;
     } else {
         uint kvh = hb - p.q_heads;
-        uint slot = (uint)slot_ids[b];
         device const bfloat* kp = qkv + (uint64_t)b * p.qkv_dim + 12288u + kvh * 256u;
         device const bfloat* vp = qkv + (uint64_t)b * p.qkv_dim + 13312u + kvh * 256u;
-        uint64_t kv_off = (uint64_t)slot * p.slot_stride + ((uint64_t)kvh * p.max_ctx + pos) * 256u;
+        uint64_t kv_off = ((uint64_t)kvh * p.kv_pool_tokens + (uint64_t)p.slot_kv_base[slot] + (uint64_t)kv_pos) * 256u;
         v_cache[kv_off + tid] = vp[tid];
         float kv = (float)kp[tid];
         float ss = block_sum<256>(kv * kv, sbuf, lane, sg);
@@ -1734,7 +1749,91 @@ kernel void fa_qkv_norm_rope_kv_write(
         float ov = kn;
         if (tid < 64u) {
             uint fi = (tid < 32u) ? tid : (tid - 32u);
-            float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 64.0f);
+            float ang = (float)rope_pos * FA_ROPE_INV_FREQ[fi];
+            float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
+            float x0 = nbuf[fi], x1 = nbuf[fi + 32u];
+            ov = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+        }
+        k_cache[kv_off + tid] = (bfloat)ov;
+    }
+}
+
+// Qwen3.8-VL Prefill QKV Norm + Exact 3D Interleaved M-RoPE (mrope_section=[11,11,10], rotary_dim=64) + KV Write
+// Verified bit-exact against mlx_vlm.models.rope_utils._interleaved_position_selector([11,11,10], 32):
+//   fi in 0..31 -> axis = fi % 3u (T: 0,3..30 [11]; H: 1,4..31 [11]; W: 2,5..29 [10])
+// Grid = (28, B), TG = (256)
+kernel void fa_qkv_norm_rope_kv_write_mrope(
+    device const bfloat* qkv       [[buffer(0)]], // [B, 14336]
+    device const bfloat* q_norm_w  [[buffer(1)]], // [256]
+    device const bfloat* k_norm_w  [[buffer(2)]], // [256]
+    device const int32_t* slot_ids [[buffer(3)]],
+    device const uint32_t* pos_ids [[buffer(4)]], // physical KV cache index per token
+    device bfloat* q_out           [[buffer(5)]],
+    device bfloat* gate_out        [[buffer(6)]],
+    device bfloat* k_cache         [[buffer(7)]], // [4, kv_pool_tokens, 256]
+    device bfloat* v_cache         [[buffer(8)]], // [4, kv_pool_tokens, 256]
+    constant FaPrepParams& p       [[buffer(9)]],
+    device const int32_t* pos_3d   [[buffer(10)]], // [B, 3] (T, H, W per token)
+    uint2 tgid                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]]
+) {
+    uint hb = tgid.x, b = tgid.y;
+    if (b >= p.B || hb >= p.q_heads + p.kv_heads) return;
+    uint slot = (uint)slot_ids[b];
+    uint kv_pos = pos_ids[b];
+    threadgroup float sbuf[8];
+    threadgroup float nbuf[256];
+
+    if (hb < p.q_heads) {
+        device const bfloat* qp = qkv + (uint64_t)b * p.qkv_dim + hb * 512u;
+        float qv = (float)qp[tid];
+        gate_out[((uint64_t)b * p.q_heads + hb) * 256u + tid] = qp[256u + tid];
+        float ss = block_sum<256>(qv * qv, sbuf, lane, sg);
+        float inv = metal::precise::rsqrt(ss / 256.0f + p.eps);
+        float qn = (float)(bfloat)(qv * inv * (float)q_norm_w[tid]);
+        nbuf[tid] = qn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float ov = qn;
+        if (tid < 64u) {
+            uint fi = (tid < 32u) ? tid : (tid - 32u);
+            uint axis = fi % 3u;
+            int32_t mpos = pos_3d[(uint64_t)b * 3u + axis];
+            float ang = (float)mpos * FA_ROPE_INV_FREQ[fi];
+            float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
+            float x0 = nbuf[fi], x1 = nbuf[fi + 32u];
+            ov = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+        }
+        uint64_t qrow;
+        if (p.q_head_major == 2u) {
+            uint hkv = hb / 6u;
+            uint qg  = hb - hkv * 6u;
+            qrow = ((uint64_t)hkv * p.B + b) * 6u + qg;
+        } else if (p.q_head_major == 1u) {
+            qrow = (uint64_t)hb * p.B + b;
+        } else {
+            qrow = (uint64_t)b * p.q_heads + hb;
+        }
+        q_out[qrow * 256u + tid] = (bfloat)ov;
+    } else {
+        uint kvh = hb - p.q_heads;
+        device const bfloat* kp = qkv + (uint64_t)b * p.qkv_dim + 12288u + kvh * 256u;
+        device const bfloat* vp = qkv + (uint64_t)b * p.qkv_dim + 13312u + kvh * 256u;
+        uint64_t kv_off = ((uint64_t)kvh * p.kv_pool_tokens + (uint64_t)p.slot_kv_base[slot] + (uint64_t)kv_pos) * 256u;
+        v_cache[kv_off + tid] = vp[tid];
+        float kv = (float)kp[tid];
+        float ss = block_sum<256>(kv * kv, sbuf, lane, sg);
+        float inv = metal::precise::rsqrt(ss / 256.0f + p.eps);
+        float kn = (float)(bfloat)(kv * inv * (float)k_norm_w[tid]);
+        nbuf[tid] = kn;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float ov = kn;
+        if (tid < 64u) {
+            uint fi = (tid < 32u) ? tid : (tid - 32u);
+            uint axis = fi % 3u;
+            int32_t mpos = pos_3d[(uint64_t)b * 3u + axis];
+            float ang = (float)mpos * FA_ROPE_INV_FREQ[fi];
             float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
             float x0 = nbuf[fi], x1 = nbuf[fi + 32u];
             ov = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
@@ -1744,9 +1843,10 @@ kernel void fa_qkv_norm_rope_kv_write(
 }
 
 struct FaAttnParams {
-    uint32_t B, start_pos, slot, q_heads, kv_heads, max_ctx, slot_stride;
+    uint32_t B, start_pos, slot, q_heads, kv_heads, kv_pool_tokens, kv_base;
     float scale; // 1 / sqrt(256) = 0.0625
     uint32_t split_nk;
+    uint32_t slot_kv_base[16];
 };
 
 // High-occupancy Decode / Verify SDPA + fused * sigmoid(gate): 8 SGs (256t), 8 dims/lane!
@@ -1754,8 +1854,8 @@ struct FaAttnParams {
 kernel void fa_gqa_decode_sdpa_gate(
     device const bfloat* q_in      [[buffer(0)]], // [B, 24, 256]
     device const bfloat* gate_in   [[buffer(1)]], // [B, 24, 256]
-    device const bfloat* k_cache   [[buffer(2)]], // [MAX_SLOTS, 4, max_ctx, 256]
-    device const bfloat* v_cache   [[buffer(3)]], // [MAX_SLOTS, 4, max_ctx, 256]
+    device const bfloat* k_cache   [[buffer(2)]], // [4, kv_pool_tokens, 256]
+    device const bfloat* v_cache   [[buffer(3)]], // [4, kv_pool_tokens, 256]
     device const int32_t* slot_ids [[buffer(4)]],
     device const uint32_t* pos_ids [[buffer(5)]],
     device bfloat* out             [[buffer(6)]], // [B, 24, 256]
@@ -1774,8 +1874,9 @@ kernel void fa_gqa_decode_sdpa_gate(
     float4 q0 = float4(qp[lane * 2u + 0u]) * p.scale;
     float4 q1 = float4(qp[lane * 2u + 1u]) * p.scale;
 
-    device const bfloat* kb = k_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
-    device const bfloat* vb = v_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
+    uint64_t kv_base = ((uint64_t)kvh * p.kv_pool_tokens + (uint64_t)p.slot_kv_base[slot]) * 256u;
+    device const bfloat* kb = k_cache + kv_base;
+    device const bfloat* vb = v_cache + kv_base;
 
     float m = -INFINITY, l = 0.0f;
     float4 o0 = float4(0.0f), o1 = float4(0.0f);
@@ -1842,7 +1943,9 @@ kernel void fa_qkv_norm_rope_kv_write_tree(
 ) {
     uint hb = tgid.x, b = tgid.y;
     if (b >= p.B || hb >= p.q_heads + p.kv_heads) return;
-    uint pos = pos_ids[b];
+    uint slot = (uint)slot_ids[b];
+    uint kv_pos = pos_ids[b];
+    int32_t rope_pos = (int32_t)kv_pos + p.slot_rope_delta[slot];
     threadgroup float sbuf[8];
     threadgroup float nbuf[256];
 
@@ -1858,7 +1961,7 @@ kernel void fa_qkv_norm_rope_kv_write_tree(
         float ov = qn;
         if (tid < 64u) {
             uint fi = (tid < 32u) ? tid : (tid - 32u);
-            float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 64.0f);
+            float ang = (float)rope_pos * FA_ROPE_INV_FREQ[fi];
             float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
             float x0 = nbuf[fi], x1 = nbuf[fi + 32u];
             ov = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
@@ -1879,15 +1982,14 @@ kernel void fa_qkv_norm_rope_kv_write_tree(
         float ov = kn;
         if (tid < 64u) {
             uint fi = (tid < 32u) ? tid : (tid - 32u);
-            float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 64.0f);
+            float ang = (float)rope_pos * FA_ROPE_INV_FREQ[fi];
             float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
             float x0 = nbuf[fi], x1 = nbuf[fi + 32u];
             ov = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
         uint n_prim = (p.q_head_major > 0u) ? p.q_head_major : 1u;
         if (br < n_prim) {
-            uint slot = (uint)slot_ids[b];
-            uint64_t kv_off = (uint64_t)slot * p.slot_stride + ((uint64_t)kvh * p.max_ctx + pos) * 256u;
+            uint64_t kv_off = ((uint64_t)kvh * p.kv_pool_tokens + (uint64_t)p.slot_kv_base[slot] + (uint64_t)kv_pos) * 256u;
             v_cache[kv_off + tid] = vp[tid];
             k_cache[kv_off + tid] = (bfloat)ov;
         } else {
@@ -1927,8 +2029,9 @@ kernel void fa_gqa_decode_sdpa_gate_tree(
     float4 q0 = float4(qp[lane * 2u + 0u]) * p.scale;
     float4 q1 = float4(qp[lane * 2u + 1u]) * p.scale;
 
-    device const bfloat* kb = k_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
-    device const bfloat* vb = v_cache + (uint64_t)slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
+    uint64_t kv_base = ((uint64_t)kvh * p.kv_pool_tokens + (uint64_t)p.slot_kv_base[slot]) * 256u;
+    device const bfloat* kb = k_cache + kv_base;
+    device const bfloat* vb = v_cache + kv_base;
 
     float m = -INFINITY, l = 0.0f;
     float4 o0 = float4(0.0f), o1 = float4(0.0f);
@@ -2024,8 +2127,9 @@ kernel void fa_gqa_prefill_nax_gate(
 
     uint kv_end = p.start_pos + qb0 + q_cnt;
     device bfloat* q_base = q_hm + (uint64_t)h * p.B * 256u;
-    device bfloat* k_base = k_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
-    device bfloat* v_base = v_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
+    uint64_t kv_off = ((uint64_t)kvh * p.kv_pool_tokens + (uint64_t)p.kv_base) * 256u;
+    device bfloat* k_base = k_cache + kv_off;
+    device bfloat* v_base = v_cache + kv_off;
 
     auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(256, (int32_t)p.B));
     auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(256, (int32_t)kv_end));
@@ -2136,8 +2240,9 @@ kernel void fa_gqa_prefill_nax_bk128_8sg(
 
     uint kv_end = p.start_pos + qb0 + q_cnt;
     device bfloat* q_base = q_hm + (uint64_t)h * p.B * 256u;
-    device bfloat* k_base = k_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
-    device bfloat* v_base = v_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
+    uint64_t kv_off = ((uint64_t)kvh * p.kv_pool_tokens + (uint64_t)p.kv_base) * 256u;
+    device bfloat* k_base = k_cache + kv_off;
+    device bfloat* v_base = v_cache + kv_off;
 
     auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(256, (int32_t)p.B));
     auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(256, (int32_t)kv_end));
@@ -2257,8 +2362,9 @@ kernel void fa_gqa_prefill_nax_gqa30_bk64_2b(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     device bfloat* q_base = q_gqa + ((uint64_t)hkv * p.B + r0) * 6u * 256u;
-    device bfloat* k_base = k_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)hkv * p.max_ctx * 256u;
-    device bfloat* v_base = v_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)hkv * p.max_ctx * 256u;
+    uint64_t kv_off = ((uint64_t)hkv * p.kv_pool_tokens + (uint64_t)p.kv_base) * 256u;
+    device bfloat* k_base = k_cache + kv_off;
+    device bfloat* v_base = v_cache + kv_off;
 
     auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(256, (int32_t)q_rows));
     auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(256, (int32_t)kv_end));
@@ -5510,11 +5616,12 @@ struct SoloFaParams {
     uint32_t q_heads;     // 24
     uint32_t kv_heads;    // 4
     uint32_t qkv_dim;     // 14336
-    uint32_t max_ctx;
-    uint32_t slot_stride; // 4 * max_ctx * 256
+    uint32_t kv_pool_tokens;
+    uint32_t kv_base;     // slot_kv_base[slot] in tokens
     float rope_theta;
     float eps;
     float scale;          // 0.0625
+    int32_t rope_delta;   // slot_rope_delta[slot] (0 for text-only, mrope_delta for VL)
     uint32_t depths[32];  // RoPE offset from start_pos
     uint32_t anc_mask[32];// bit j=1 -> query i attends to solo_k/v[j]
 };
@@ -5536,7 +5643,7 @@ kernel void fa_qkv_norm_rope_solotree(
 ) {
     uint hb = tgid.x, b = tgid.y;
     if (b >= p.B || hb >= p.q_heads + p.kv_heads) return;
-    uint pos = p.start_pos + p.depths[b];
+    int32_t rope_pos = (int32_t)(p.start_pos + p.depths[b]) + p.rope_delta;
     threadgroup float sbuf[8];
     threadgroup float nbuf[256];
 
@@ -5552,7 +5659,7 @@ kernel void fa_qkv_norm_rope_solotree(
         float ov = qn;
         if (tid < 64u) {
             uint fi = (tid < 32u) ? tid : (tid - 32u);
-            float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 64.0f);
+            float ang = (float)rope_pos * FA_ROPE_INV_FREQ[fi];
             float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
             float x0 = nbuf[fi], x1 = nbuf[fi + 32u];
             ov = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
@@ -5573,7 +5680,7 @@ kernel void fa_qkv_norm_rope_solotree(
         float ov = kn;
         if (tid < 64u) {
             uint fi = (tid < 32u) ? tid : (tid - 32u);
-            float ang = (float)pos * metal::precise::pow(p.rope_theta, -(float)(2u * fi) / 64.0f);
+            float ang = (float)rope_pos * FA_ROPE_INV_FREQ[fi];
             float c = metal::precise::cos(ang), s = metal::precise::sin(ang);
             float x0 = nbuf[fi], x1 = nbuf[fi + 32u];
             ov = (tid < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
@@ -5586,8 +5693,8 @@ kernel void fa_qkv_norm_rope_solotree(
 kernel void fa_gqa_decode_sdpa_gate_solotree(
     device const bfloat* q_in    [[buffer(0)]], // [32, 24, 256]
     device const bfloat* gate_in [[buffer(1)]], // [32, 24, 256]
-    device const bfloat* k_cache [[buffer(2)]], // [MAX_SLOTS, 4, max_ctx, 256]
-    device const bfloat* v_cache [[buffer(3)]], // [MAX_SLOTS, 4, max_ctx, 256]
+    device const bfloat* k_cache [[buffer(2)]], // [4, kv_pool_tokens, 256]
+    device const bfloat* v_cache [[buffer(3)]], // [4, kv_pool_tokens, 256]
     device const bfloat* solo_k  [[buffer(4)]], // [4, 32, 256]
     device const bfloat* solo_v  [[buffer(5)]], // [4, 32, 256]
     device bfloat* out           [[buffer(6)]], // [32, 24, 256]
@@ -5603,8 +5710,9 @@ kernel void fa_gqa_decode_sdpa_gate_solotree(
     float4 q0 = float4(qp[lane * 2u + 0u]) * p.scale;
     float4 q1 = float4(qp[lane * 2u + 1u]) * p.scale;
 
-    device const bfloat* kb  = k_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
-    device const bfloat* vb  = v_cache + (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
+    uint64_t kv_off = ((uint64_t)kvh * p.kv_pool_tokens + (uint64_t)p.kv_base) * 256u;
+    device const bfloat* kb  = k_cache + kv_off;
+    device const bfloat* vb  = v_cache + kv_off;
     device const bfloat* skb = solo_k  + (uint64_t)kvh * 32u * 256u;
     device const bfloat* svb = solo_v  + (uint64_t)kvh * 32u * 256u;
 
@@ -5670,7 +5778,7 @@ kernel void fa_gqa_decode_sdpa_gate_solotree(
 
 // Commit accepted tree path from solo_k/v into committed fa_k_cache/v_cache!
 struct SoloCommitParams {
-    uint32_t slot, in_buf, num_slots, start_pos, n_commit, max_ctx, slot_stride, conv_dim, conv_stride, ssm_stride;
+    uint32_t slot, in_buf, num_slots, start_pos, n_commit, kv_pool_tokens, kv_base, conv_dim, conv_stride, ssm_stride;
     uint8_t  nodes[32];
 };
 
@@ -5689,7 +5797,7 @@ kernel void fa_commit_path(
     uint node = (uint)p.nodes[step];
     uint pos  = p.start_pos + step;
     uint64_t soff = ((uint64_t)kvh * 32u + node) * 256u + tid * 4u;
-    uint64_t doff = (uint64_t)p.slot * p.slot_stride + ((uint64_t)kvh * p.max_ctx + pos) * 256u + tid * 4u;
+    uint64_t doff = ((uint64_t)kvh * p.kv_pool_tokens + (uint64_t)p.kv_base + (uint64_t)pos) * 256u + tid * 4u;
     *(device bfloat4*)(k_cache + doff) = *(device const bfloat4*)(solo_k + soff);
     *(device bfloat4*)(v_cache + doff) = *(device const bfloat4*)(solo_v + soff);
 }
@@ -7259,7 +7367,7 @@ kernel void fa_gqa_prefill_splitkv_nax(
     }
 
     device bfloat* q_ptr = q_in + ((uint64_t)h * p.B) * 256u;
-    uint64_t kv_base = (uint64_t)p.slot * p.slot_stride + (uint64_t)kvh * p.max_ctx * 256u;
+    uint64_t kv_base = ((uint64_t)kvh * p.kv_pool_tokens + (uint64_t)p.kv_base) * 256u;
     device bfloat* k_ptr = k_cache + kv_base;
     device bfloat* v_ptr = v_cache + kv_base;
 

@@ -3,7 +3,7 @@ OBJCXX   = clang++
 METAL    = xcrun -sdk macosx metal
 METALLIB = xcrun -sdk macosx metallib
 
-CXXFLAGS    = -O3 -std=c++20 -arch arm64 -I native -I src
+CXXFLAGS    = -O3 -std=c++20 -arch arm64 -I native -I src -I include
 OBJCXXFLAGS = -O3 -std=c++20 -fobjc-arc -arch arm64 -I native
 METALFLAGS  = -std=metal4.1 -O3 -ffast-math -I metal
 LDFLAGS     = -lpthread -framework Metal -framework Foundation -framework Accelerate
@@ -38,7 +38,7 @@ build/test_main.o: src/test_main.cpp src/engine.hpp src/weights.hpp src/arena.hp
 build/qwen38-test: build/test_main.o build/metal_bridge.o
 	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
 
-build/http_server.o: src/http_server.cpp src/bpe_detok.hpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
+build/http_server.o: src/http_server.cpp src/bpe_detok.hpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h include/mm_sidecar_client.hpp | build
 	$(CXX) $(CXXFLAGS) -c src/http_server.cpp -o $@
 
 build/qwen38-http: build/http_server.o build/metal_bridge.o

@@ -17,15 +17,17 @@ int main(int argc, char** argv) {
     std::string solospec_dir;
     bool do_profile = false;
     bool do_solo_test = false;
+    uint32_t max_ctx = 262144;
     for (int i = 3; i < argc; ++i) {
         if (std::strcmp(argv[i], "--profile") == 0) do_profile = true;
         else if (std::strcmp(argv[i], "--solospec") == 0) do_solo_test = true;
         else if (std::strcmp(argv[i], "--solospec-dir") == 0 && i + 1 < argc) solospec_dir = argv[++i];
+        else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)std::atoi(argv[++i]);
         else dflash_dir = argv[i];
     }
 
     qwen38::Qwen38Engine eng;
-    if (!eng.init(model_dir, metallib, dflash_dir, 32768, 1, solospec_dir)) return 1;
+    if (!eng.init(model_dir, metallib, dflash_dir, max_ctx, 1, solospec_dir)) return 1;
 
     std::vector<int32_t> prompt = {
         248045, 846, 198, 3710, 369, 220, 16, 22, 348, 220, 17, 18, 30,

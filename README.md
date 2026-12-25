@@ -4,13 +4,13 @@
 
 A custom C++20 and Apple Metal 4.1 inference engine and native HTTP server for **[`ddalcu/Qwen3.8-27B-MLX-Serve-8bit`](https://huggingface.co/ddalcu/Qwen3.8-27B-MLX-Serve-8bit)**, built and optimized specifically for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**.
 
-Qwen3.8-27B is a dense 27-billion-parameter hybrid linear-attention and full-attention model (~29 GB in Apple's 8-bit **MLX** quantized format). This engine pairs the untouched 8-bit target model with **tri-mode 100% lossless speculative decoding**—combining **[`nvidia/Qwen3.8-27B-SoloSpec`](https://huggingface.co/nvidia/Qwen3.8-27B-SoloSpec)** (**SoloSpec**, a lightweight self-drafting adapter trained to predict upcoming tokens from the model's own representations), **[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)** (**DFlash2**, a companion draft model), and zero-cost prompt-lookup drafting—delivering **2.7x faster** single-user generation than current `mlx-serve` (**5.1x** vs stock `mlx`), **418 tokens/s** code refactoring (**2.2x** vs `mlx-serve`), and **16 simultaneous users** at over **514 tokens/s** (**1.8x–2.0x** vs `mlx-serve`).
+Qwen3.8-27B is a dense 27-billion-parameter hybrid linear-attention and full-attention vision-language model (~29 GB in Apple's 8-bit **MLX** quantized format) with a native **262,144-token (256K)** context window. This engine pairs the untouched 8-bit target model with **tri-mode 100% lossless speculative decoding**—combining **[`nvidia/Qwen3.8-27B-SoloSpec`](https://huggingface.co/nvidia/Qwen3.8-27B-SoloSpec)** (**SoloSpec**, a lightweight self-drafting adapter), **[`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)** (**DFlash2**, a companion draft model), and zero-cost prompt-lookup drafting—plus **full native 256K elastic context** and **Qwen3.8-VL 3D M-RoPE multi-image vision**. It delivers **2.7x faster** single-user generation than current `mlx-serve` (**5.1x** vs stock `mlx`), **418 tokens/s** code refactoring (**2.2x** vs `mlx-serve`), and **16 simultaneous users** at over **514 tokens/s** (**1.8x–2.0x** vs `mlx-serve`).
 
 ## Performance at a Glance
 
 ![qwen38-27b-metal Performance Comparison](docs/performance.svg)
 
-All measurements were verified on a single Apple M5 Ultra Mac Studio (512 GB unified memory, 80-core GPU) with zero disk swap and zero GPU errors. Stock baselines below are from current `mlx-serve` (8-bit), with earlier non-speculative `mlx` numbers noted where applicable:
+All measurements were verified on a single Apple M5 Ultra Mac Studio (512 GB unified memory, 80-core GPU) with **0.00 MB disk swap** and zero GPU errors. Stock baselines below are from current `mlx-serve` (8-bit), with earlier non-speculative `mlx` numbers noted where applicable:
 
 | Benchmark | Stock Baseline (`mlx-serve` / `mlx`) | `qwen38-27b-metal` | Improvement |
 | --- | ---: | ---: | --- |
@@ -23,6 +23,16 @@ All measurements were verified on a single Apple M5 Ultra Mac Studio (512 GB uni
 | **16 Simultaneous Users** | 283.0 e2e / 333.9 combined (`mlx-serve`) | **514.5** end-to-end / **668.5 tokens/s** combined | **1.8x** e2e / **2.0x** combined |
 | **4K Prompt Reading (cold / warm prefix)** | 2,393.3 tok/s / 65.7 ms exact (404 ms tail) *(2,086.2 `mlx`)* | **2,463.3 tokens/s** / **55.7 ms** warm | **+3%** vs `mlx-serve` (**+18%** vs `mlx`), **7.3x** tail-edit |
 | **16K Prompt Reading (cold / warm prefix)** | 2,008.7 tok/s / 133.9 ms exact (182.8 ms tail) | **2,394.6 tokens/s** / **78.0 ms** warm | **+19% faster** cold (**1.7x–2.3x** warm), 3/3 needle pass |
+| **256K Native Context (245.9K Needle)** | 262,144 max context | **837.1 tokens/s** prefill (245,877 tok, exact pass) | Full 262,144 native context, **0.00 MB** swap |
+
+### Verified 256K & Vision Upgrade Parity
+
+Back-to-back A/B verification confirmed **zero short-context regression** when upgrading from 32K text-only to full **262,144** elastic context + multi-image vision:
+
+- **Short-Context A/B Parity:** **100.2%** bit-exact single-user decode (`c1`), **98.9%–99.9%** concurrent decode (`c4`–`c16`), and **100.1%** cold 4K/16K prefill—with identical **32.5 GiB** cold RSS and **0.00 MB** swap delta.
+- **256K Needle-in-a-Haystack:** Exact needle retrieval at **245,877 prompt tokens** (`837.1 tokens/s` prefill, 58 SSE keepalives, `32.7 GiB` host RSS + ~15 GiB GPU attention KV, **0.00 MB** swap), plus explicit `HTTP 400` validation for prompts `>= 262,144` tokens.
+- **Qwen3.8-VL Multi-Image Vision:** Single-image OpenAI `image_url`, Anthropic `/v1/messages` images, and **10-image batches** (24,096 tokens, `49.7 tokens/s` decode) all verified. Text-only requests bypass the sidecar completely (**0 ms** boot overhead, **0 GiB** cold RSS); once activated for vision, total process RSS stays around **36.5 GiB**.
+- **Reasoning & Tool Calling:** Verified `reasoning_effort` (`low`, `medium`, `xhigh`) and `enable_thinking: false` alongside structured OpenAI `tool_calls` and Anthropic `/v1/messages`.
 
 ## Quality & Accuracy (gBench)
 
@@ -36,17 +46,17 @@ Evaluated live over HTTP on the local `gBench` suite (Dec 2026):
 ## What This Engine Accomplishes
 
 - **5x faster dense 27B generation with zero quality loss:** Lifts single-user output from 25.6 tokens/s to **130.2 tokens/s** (deterministic), **133.9 tokens/s** (creative sampling, peak **188.6 tokens/s**), and **159.9 tokens/s** in thinking mode while verifying every token against the untouched 8-bit model.
-- **Automatic tri-mode speculation:** Seamlessly switches between zero-cost prompt-lookup drafting (hitting **418.3 tokens/s** on code refactoring), DFlash2 tree drafting, and SoloSpec self-drafting depending on what runs fastest for the current prompt.
-- **Faster prompt reading than stock MLX:** Uses Apple M5 hardware 8-bit integer matrix acceleration to beat stock MLX by **+18%** on 4K prompts (**2,463.3 tokens/s**) and sustain **2,394.6 tokens/s** on 16K prompts.
-- **16 simultaneous users in ~32.2 GB of RAM:** Delivers **514.5 tokens/s** end-to-end (**668.5 tokens/s** combined decode) across 16 concurrent users with zero disk swap, full OpenAI `/v1/chat/completions` & `/v1/completions`, and Anthropic `/v1/messages` streaming support.
+- **Full native 262,144-token context in a flat ~32.5 GiB cold footprint:** Because 48 of Qwen3.8-27B's 64 layers use O(1) recurrent linear attention and only 16 layers grow linearly (`64 KiB/token`), an elastic 524,288-token GPU attention pool serves up to 16×32K or 2×262K conversations with zero upfront memory tax and zero disk swap.
+- **Multi-image Qwen3.8-VL vision without slowing down text decode:** A lazy persistent MLX sidecar (`mm_sidecar/`) encodes OpenAI and Anthropic image inputs on demand, feeding embeddings and 3D interleaved M-RoPE positions directly into the Metal prefill kernel while leaving the Metal decode loop untouched.
+- **16 simultaneous users with OpenAI & Anthropic APIs:** Delivers **514.5 tokens/s** end-to-end (**668.5 tokens/s** combined decode) across 16 concurrent users with full `/v1/chat/completions`, `/v1/completions`, and `/v1/messages` streaming support.
 
 ## How We Achieved These Improvements
 
-- **Hardware 8-Bit Integer Matrix Prefill & Uniform Verification Kernels:** Custom **Metal 4.1** (Apple's GPU programming framework) shaders harness the M5 Ultra's native 8-bit integer matrix units to accelerate prompt reading past stock MLX, while double-buffered multi-partition verification kernels deliver consistent, bit-exact latency across batches of 8 to 64 tokens (hitting a 1,018 tokens/s verification ceiling at batch size 64).
-- **Tri-Mode Speculative Router (`Prompt Lookup + DFlash2 + SoloSpec`):** Combines three complementary drafters behind one lossless verifier. An online throughput router tracks real-time speeds—using DFlash2's adaptive 4-branch tree for general chat, escalating to SoloSpec's compressed 4-bit self-drafter during long reasoning chains, and engaging longest-suffix prompt-lookup matching (up to 63 verified tokens per pass) on code edits.
-- **GPU-Accelerated Linear & Full Attention:** Chunked parallel linear-attention kernels and fused norm-and-quantize steps eliminate over a gigabyte of redundant memory traffic per prompt chunk, while 2-barrier FlashAttention kernels keep long-context reading fast at 16K tokens.
-- **16-Slot Continuous Batching with Dual-Die Striping:** Conversation attention caches allocate lazily on GPU demand while compact recurrent states stripe evenly across both M5 Ultra dies—doubling concurrency to 16 slots at **~32.2 GB** peak memory, with batched short-prompt prefill keeping time to first token around **364 ms** even under a 16-user burst.
-- **Inline Turn-Boundary Prefix Caching:** Captures exact conversation turn boundaries automatically and restores cached memory inline with the first compute pass, driving warm 4K time to first token to **55.7 ms** and 16K to **78.0 ms**.
+- **Hardware 8-Bit Integer Matrix Prefill & Uniform Verification Kernels:** Custom **Metal 4.1** shaders harness the M5 Ultra's native 8-bit integer matrix units to accelerate prompt reading past stock MLX, while double-buffered multi-partition verification kernels deliver consistent, bit-exact latency across batches of 8 to 64 tokens (1,018 tokens/s verification ceiling at batch size 64).
+- **Tri-Mode Speculative Router (`Prompt Lookup + DFlash2 + SoloSpec`):** Combines three complementary drafters behind one lossless verifier—using DFlash2's adaptive 4-branch tree for general chat, SoloSpec's compressed 4-bit self-drafter during long reasoning chains, and longest-suffix prompt-lookup matching (up to 63 verified tokens per pass) on code edits.
+- **Elastic 256K Attention Pool & Native 3D Interleaved M-RoPE:** Head-major elastic KV allocation grows slot memory lazily on demand (with GPU-blit compaction when needed) up to 262,144 tokens, paired with FP64-derived rotary frequencies and a dedicated 3D interleaved M-RoPE (`[11, 11, 10]`) prefill kernel with per-slot decode position offsets.
+- **Lazy Persistent Vision Sidecar:** `include/mm_sidecar_client.hpp` auto-discovers the vendored `mm_sidecar/` encoder over a local Unix socket and spawns it only when a request actually contains images—preserving 0 ms boot overhead and 0 GiB extra RAM for text-only workloads.
+- **Inline Turn-Boundary Prefix Caching:** Captures exact text conversation turn boundaries automatically and restores cached memory inline with the first compute pass, driving warm 4K time to first token to **55.7 ms** and 16K to **78.0 ms**.
 
 ## Development Methodology
 
@@ -86,7 +96,10 @@ make -j4 metallib && make -j4 all
 # Set up the isolated Python environment for the tokenizer helper
 uv sync
 
-# Start the server in the background (waits for /health)
+# Optional: set up the lazy MLX vision sidecar for image_url / Anthropic image inputs
+(cd mm_sidecar && uv sync)
+
+# Start the server in the background (defaults to 262,144 max context; waits for /health)
 MODEL_DIR="$HOME/models/ddalcu/Qwen3.8-27B-MLX-Serve-8bit" \
 DRAFT_DIR="$HOME/models/incoai/Qwen3.8-27B-DFlash2" \
 ./start.sh start
@@ -100,7 +113,7 @@ curl -s http://127.0.0.1:8111/health | python3 -m json.tool
 ### 3. Quick API Test
 
 ```bash
-# OpenAI-compatible Chat Completions
+# OpenAI-compatible Chat Completions (supports text, tools, reasoning_effort, and image_url)
 curl -s http://127.0.0.1:8111/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
@@ -110,7 +123,7 @@ curl -s http://127.0.0.1:8111/v1/chat/completions \
     "max_tokens": 128
   }'
 
-# Anthropic-compatible Messages API
+# Anthropic-compatible Messages API (supports text and base64 images)
 curl -s http://127.0.0.1:8111/v1/messages \
   -H "Content-Type: application/json" \
   -d '{

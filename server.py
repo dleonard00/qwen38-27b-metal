@@ -30,7 +30,7 @@ TOK_THINK_CLOSE = 248069
 
 class Qwen38MetalLib:
     def __init__(self, dylib_path: str, model_dir: str, metallib_path: str,
-                 dflash_dir: str = "", solospec_dir: str = "", max_ctx: int = 32768):
+                 dflash_dir: str = "", solospec_dir: str = "", max_ctx: int = 262144):
         self.lib = ctypes.CDLL(dylib_path)
 
         self.lib.qwen38_set_qos_interactive.argtypes = []
@@ -571,7 +571,7 @@ def main():
     p.add_argument("--dflash-dir", default=default_dflash_dir, help="Path to DFlash2 drafter weights; empty string disables DFlash2 (env: DRAFT_DIR or QWEN38_DFLASH_DIR)")
     p.add_argument("--solospec-dir", default=default_solospec_dir, help="Path to SoloSpec adapter+LiteTree weights; empty string disables SoloSpec (env: QWEN38_SOLOSPEC_DIR)")
     p.add_argument("--draft-mode", default=os.environ.get("QWEN38_DRAFT_MODE", "auto"), choices=["auto", "solospec", "dflash2", "none"], help="Draft mode: auto (SoloSpec+N-gram c1 / DFlash2 c2..c4), solospec, dflash2, none")
-    p.add_argument("--max-ctx", type=int, default=int(os.environ.get("QWEN38_MAX_CTX", os.environ.get("MAX_CTX", "32768"))), help="Max context length per slot (default: 32768, env: MAX_CTX or QWEN38_MAX_CTX)")
+    p.add_argument("--max-ctx", type=int, default=int(os.environ.get("QWEN38_MAX_CTX", os.environ.get("MAX_CTX", "262144"))), help="Max context length per slot (default: 262144, env: MAX_CTX or QWEN38_MAX_CTX)")
     p.add_argument("--model-name", default=os.environ.get("QWEN38_MODEL_NAME", "qwen3.8-27b"), help="Reported OpenAI/Anthropic model ID (default: qwen3.8-27b)")
     args = p.parse_args()
     os.environ["QWEN38_DRAFT_MODE"] = args.draft_mode
